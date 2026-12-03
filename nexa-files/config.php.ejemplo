@@ -1,0 +1,13 @@
+<?php
+// Nexa Files - ejemplo de configuracion. Copiar a config.php y completar.
+// Los valores reales (token y credenciales) van en secret.php, que NUNCA
+// se comparte ni se sube a repositorios.
+define('NEXA_TOKEN', '');              // se completa desde secret.php
+define('NEXA_ALLOW_EXEC', true);       // consola de comandos por la API
+define('NEXA_EVERYTHING_URL', 'http://127.0.0.1:70'); // busqueda global (Everything)
+define('NEXA_EV_USER', '');            // se completa desde secret.php
+define('NEXA_EV_PASS', '');            // se completa desde secret.php
+define('NEXA_MAX_TEXT', 1048576);      // tamano maximo de archivo de texto editable
+define('NEXA_TRASH', __DIR__ . '/papelera');
+define('NEXA_LOG', __DIR__ . '/nexa-files.log');
+if (file_exists(__DIR__ . '/secret.php')) { require __DIR__ . '/secret.php'; }
