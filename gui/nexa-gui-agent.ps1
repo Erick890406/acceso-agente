@@ -48,7 +48,12 @@ while ($true) {
     $id = [IO.Path]::GetFileNameWithoutExtension($cmdFile.Name)
     $result = @{ id = $id; ok = $false; action = ''; detail = '' }
     try {
-      $cmd = Get-Content $cmdFile.FullName -Raw | ConvertFrom-Json
+      $raw = $null
+      for ($try = 0; $try -lt 12 -and -not $raw; $try++) {
+        try { $raw = Get-Content $cmdFile.FullName -Raw } catch { Start-Sleep -Milliseconds 400 }
+      }
+      if (-not $raw) { throw 'no se pudo leer el comando (archivo ocupado)' }
+      $cmd = $raw | ConvertFrom-Json
       $result.action = $cmd.action
       switch ($cmd.action) {
         'screenshot' { Take-Screenshot (Join-Path $outbox "$id.png"); $result.detail = "$id.png" }
