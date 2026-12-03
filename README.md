@@ -37,6 +37,24 @@ Todo el código es texto legible en `instalar-acceso.ps1`:
 - Muestra al final el nombre del equipo, tu usuario y tu IP de
   Tailscale: esos tres datos son los que tu agente necesita.
 
+## Extra: GUI de Windows para tu agente (carpeta `gui/`)
+
+El acceso SSH da consola, pero Windows aísla esa sesión del escritorio.
+La carpeta `gui/` trae **Nexa GUI v1**: un agente en PowerShell que corre
+dentro de tu sesión y obedece comandos que tu agente deja por SSH, para
+que pueda **ver tu pantalla (capturas) y usar mouse y teclado** —
+capturas, clics, escritura, abrir programas y enfocar ventanas — sin
+abrir ningún puerto nuevo (todo viaja por SSH/Tailscale).
+
+- Instalación: primero el acceso SSH de arriba, después doble clic en
+  `gui/instalar-gui.cmd`. Queda en `C:\nexa-gui\` y arranca solo al
+  iniciar sesión (tarea programada `NexaGUI`).
+- Límites: necesita tu sesión iniciada y desbloqueada; no opera la
+  pantalla segura de administrador (UAC) ni la de bloqueo.
+- Para quitarlo: `gui/desinstalar-gui.ps1`.
+- Detalle completo en `gui/LEEME-GUI.md`; el cliente que usa el agente
+  de IA es `gui/nexa_gui.py`.
+
 ## Requisitos
 
 - Windows 10/11 (probado en Windows 11 Pro 24H2).
