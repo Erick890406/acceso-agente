@@ -75,7 +75,9 @@ $contenido = Get-Content $archivoKeys -Raw
 if ($contenido -notlike "*$($ClavePublica.Split(' ')[1])*") {
     Add-Content -Path $archivoKeys -Value $ClavePublica -Encoding ascii
 }
-icacls.exe $archivoKeys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+# Permisos por SID (no por nombre): funciona en Windows en cualquier
+# idioma. S-1-5-32-544 = Administradores, S-1-5-18 = SYSTEM.
+icacls.exe $archivoKeys /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" | Out-Null
 Ok "Clave autorizada para cuentas administradoras."
 
 # --- 7. Tambien en la carpeta del usuario (cuentas normales) -
