@@ -1,8 +1,27 @@
-# Acceso Agente — acceso SSH a tu PC para tu agente de IA
+# Acceso Agente — tu agente de IA controla tu PC, como un agente local
 
-Paquete para darle a tu agente (Muse u otro) acceso por consola a tu
-PC con Windows, de forma segura: red privada de Tailscale + clave
-pública. Sin contraseñas y revocable en cualquier momento.
+Suite completa para que un agente que vive en la nube (Muse u otro)
+trabaje en tu PC con Windows **igual que un agente instalado en local**:
+consola, archivos, pantalla, mouse y teclado, y hasta los Android
+conectados a la PC. Todo sobre la red privada de Tailscale, solo con
+clave pública, sin puertos abiertos a internet y revocable cuando quieras.
+
+## La suite (5 piezas)
+
+1. **Acceso SSH** (este paquete) — consola completa: comandos, archivos,
+   servicios, compilar y ejecutar proyectos en tu PC.
+2. **Nexa GUI** (carpeta `gui/`) — el agente ve tu pantalla (capturas) y
+   usa mouse y teclado dentro de tu sesión.
+3. **Nexa Files** (carpeta `nexa-files/`) — explorador web + API con
+   token: archivos de todas tus unidades, editor de código y búsqueda
+   global en la PC.
+4. **Red privada Tailscale** — el transporte seguro entre el agente y
+   tu PC; nada queda expuesto a internet.
+5. **Puente Android (ADB)** — desde tu PC, el agente llega a tu teléfono
+   y tablet: instalar APKs, pasar archivos, capturas y registros.
+
+Y el `SKILL.md` de la raíz le enseña a cualquier agente a instalarlo
+todo con la frase: «instalá este repositorio».
 
 ## Para la persona (3 pasos)
 
