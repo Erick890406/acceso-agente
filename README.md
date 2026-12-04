@@ -13,8 +13,9 @@ clave pública, sin puertos abiertos a internet y revocable cuando quieras.
 2. **Nexa GUI** (carpeta `gui/`) — el agente ve tu pantalla (capturas) y
    usa mouse y teclado dentro de tu sesión.
 3. **Nexa Files** (carpeta `nexa-files/`) — explorador web + API con
-   token: archivos de todas tus unidades, editor de código y búsqueda
-   global en la PC.
+   token: archivos, consola, editor, búsqueda global en la PC
+   (instantánea con Everything; sin él, modo compatible), multimedia
+   con FFmpeg, convertidor con cola y compresor de imágenes (v2.6.1).
 4. **Red privada Tailscale** — el transporte seguro entre el agente y
    tu PC; nada queda expuesto a internet.
 5. **Puente Android (ADB)** — desde tu PC, el agente llega a tu teléfono

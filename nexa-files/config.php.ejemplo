@@ -1,13 +1,50 @@
 <?php
-// Nexa Files - ejemplo de configuracion. Copiar a config.php y completar.
-// Los valores reales (token y credenciales) van en secret.php, que NUNCA
-// se comparte ni se sube a repositorios.
-define('NEXA_TOKEN', '');              // se completa desde secret.php
-define('NEXA_ALLOW_EXEC', true);       // consola de comandos por la API
-define('NEXA_EVERYTHING_URL', 'http://127.0.0.1:70'); // busqueda global (Everything)
-define('NEXA_EV_USER', '');            // se completa desde secret.php
-define('NEXA_EV_PASS', '');            // se completa desde secret.php
-define('NEXA_MAX_TEXT', 1048576);      // tamano maximo de archivo de texto editable
-define('NEXA_TRASH', __DIR__ . '/papelera');
-define('NEXA_LOG', __DIR__ . '/nexa-files.log');
-if (file_exists(__DIR__ . '/secret.php')) { require __DIR__ . '/secret.php'; }
+// ============================================================
+//  NEXA FILES - Configuracion (v2.3)
+//  Los secretos (token y credenciales de Everything) viven en
+//  secret.php, un archivo aparte que NUNCA viene en los paquetes
+//  de actualizacion: asi reemplazar config.php ya no los borra.
+//  Si secret.php existe, sus valores mandan sobre los de aqui.
+// ============================================================
+
+if (file_exists(__DIR__ . '/secret.php')) {
+    require __DIR__ . '/secret.php';
+}
+
+// Token de acceso (definelo en secret.php; este es solo respaldo).
+if (!defined('NEXA_TOKEN')) {
+    define('NEXA_TOKEN', 'CAMBIA-ESTE-TOKEN-por-uno-largo-y-secreto');
+}
+
+// Tamano maximo (en bytes) para leer/editar un archivo como texto.
+define('NEXA_MAX_TEXT', 5 * 1024 * 1024); // 5 MB
+
+// v2.0 - opciones avanzadas:
+// Permitir ejecutar comandos de Windows desde Nexa Files.
+// Es la funcion mas poderosa (y la mas peligrosa): dejala en
+// true solo mientras el acceso sea local y el token sea fuerte.
+define('NEXA_ALLOW_EXEC', true);
+
+// Registrar cada accion de la API en nexa-files.log (junto al index).
+define('NEXA_LOG', true);
+
+// Carpeta papelera para el borrado suave (reversible).
+define('NEXA_TRASH', 'C:\\NexaPapelera');
+
+// Integracion con Everything (busqueda global instantanea).
+// Nexa Files consulta el servidor HTTP de Everything EN LA MISMA
+// PC. Deja la URL vacia para probar automaticamente 127.0.0.1:70
+// y 192.168.1.10:70, o fija la tuya, ej. 'http://192.168.1.10:70'.
+// El usuario y la contrasena de Everything van en secret.php.
+define('NEXA_EVERYTHING_URL', '');
+if (!defined('NEXA_EV_USER')) define('NEXA_EV_USER', '');
+if (!defined('NEXA_EV_PASS')) define('NEXA_EV_PASS', '');
+
+// v2.4 - Multimedia (FFmpeg). Deja vacio para autodeteccion:
+// se busca en tools\ junto a Nexa Files, C:\ffmpeg, Laragon y la
+// instalacion de WinGet (Gyan.FFmpeg) de esta PC, y en el PATH.
+// Solo fija una ruta si quieres forzar un ffmpeg concreto.
+// define('NEXA_FFMPEG', 'C:\\ruta\\ffmpeg.exe');
+// define('NEXA_FFPROBE', 'C:\\ruta\\ffprobe.exe');
+// Carpeta de cache para miniaturas/formas de onda generadas.
+// define('NEXA_MEDIA_CACHE', 'C:\\NexaFilesCache');

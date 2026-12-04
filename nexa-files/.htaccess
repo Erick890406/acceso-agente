@@ -1,0 +1,8 @@
+# Solo acceso LOCAL a Nexa Files (esta misma PC) y a la red privada
+# Tailscale de Erick (rango 100.64.0.0/10), por donde entra Nexa.
+# Sin esto, cualquiera en tu red local (o desde internet si abres
+# puertos) podria intentar entrar. NO quites este archivo ni
+# abras puertos del router hacia esta PC.
+Require ip 127.0.0.1
+Require ip ::1
+Require ip 100.64.0.0/10

@@ -1,16 +1,40 @@
 <?php
 // ============================================================
-//  NEXA FILES v2.3.2
+//  NEXA FILES v2.6.1
+//  (v2.6.1: la busqueda global NUNCA se rompe sin Everything:
+//   respaldo nativo por unidades con aviso en pantalla; sysinfo
+//   reporta el estado de Everything. Everything y FFmpeg son
+//   opcionales: el nucleo funciona sin ellos.)
+//  (v2.6.0:
+//  (v2.6.0: compresor de imagenes estilo OptiPhoto (calidad
+//   con presets y deslizador, WebP/JPEG/PNG, ancho maximo, por
+//   lote, con ahorro %) y boton rapido A MP3 en el explorador.)
+//  (v2.5.3:
+//  (v2.5.3: ffmpeg desde Apache SIN tuberias (stdin NUL y
+//   salida a archivos, como el trabajador): con tuberias las
+//   miniaturas quedaban colgadas al arrancar en Windows.)
+//  (v2.5.2:
+//  (v2.5.2: correccion de cuelgues: ffmpeg con -nostdin (en
+//   Windows, lanzado desde Apache, quedaba vivo tras terminar y
+//   bloqueaba la sesion), session_write_close tras autenticar y
+//   taskkill duro al agotar el tiempo de los procesos.)
+//  (v2.5.1:
+//  (v2.5.1: progreso REAL en vivo: el trabajador lee el time=
+//   del registro de ffmpeg; por tuberia quedaba en 0 en Windows.)
+//  (v2.5.0:
+//  (v2.5.0: CONVERTIDOR PROFESIONAL tipo FormatFactory: cola de
+//   trabajos en segundo plano (convert-worker.php), progreso
+//   animado en vivo con % real de FFmpeg, cancelar trabajos en
+//   cola o en curso, y conversion por lote desde el explorador.)
+//  (v2.4.0:
+//  (v2.4.0: MULTIMEDIA con FFmpeg/FFprobe de la PC: reproducir en el
+//   navegador (streaming con Range), informacion tecnica (ffprobe),
+//   miniaturas y forma de onda, capturar fotogramas y convertir a
+//   MP4 / MP4 720p / WebM / GIF / MP3 / M4A / WAV / OGG. Rediseño
+//   visual completo con iconos Phosphor del paquete de esta PC:
+//   ninguna pantalla queda sin estilo.)
 //  (v2.3.2: busqueda global afinada: primero es.exe, la CLI oficial
-//   de Everything, con rutas exactas a nivel de archivo; el lector
-//   HTML queda como respaldo y ahora tambien complementa parciales.)
-//  (v2.3.1: el lector de resultados de Everything acepta mas
-//   formatos de pagina: enlaces o rutas en el texto.)
-//  (v2.3: los secretos viven en secret.php, fuera de los paquetes
-//   de actualizacion; config.php lo carga si existe.)
-//  (v2.2: la API acepta tambien Authorization: Bearer, ademas de
-//   X-Nexa-Token y el parametro token.)
-//  (v2.1: editor de codigo integrado estilo VS Code.)
+//   de Everything, con rutas exactas a nivel de archivo.)
 //  Panel de control de archivos y sistema para Laragon (Windows).
 //  Permite a Nexa (via el Chrome de Erick, en localhost) operar
 //  la PC: archivos completos + busqueda + zip + ejecutar comandos.
@@ -32,6 +56,9 @@ if (!defined('NEXA_MAX_TEXT'))   define('NEXA_MAX_TEXT', 5 * 1024 * 1024);
 if (!defined('NEXA_ALLOW_EXEC')) define('NEXA_ALLOW_EXEC', true);
 if (!defined('NEXA_LOG'))        define('NEXA_LOG', true);
 if (!defined('NEXA_TRASH'))      define('NEXA_TRASH', 'C:\\NexaPapelera');
+if (!defined('NEXA_FFMPEG'))     define('NEXA_FFMPEG', '');
+if (!defined('NEXA_FFPROBE'))    define('NEXA_FFPROBE', '');
+if (!defined('NEXA_MEDIA_CACHE')) define('NEXA_MEDIA_CACHE', '');
 
 session_start();
 
@@ -69,6 +96,226 @@ function is_text_file($path, $size) {
     if (strpos($chunk, "\0") !== false) return false;
     return mb_check_encoding($chunk, 'UTF-8') || mb_check_encoding($chunk, 'Windows-1252');
 }
+// ---------- Multimedia (FFmpeg / FFprobe) v2.4 ----------
+function media_ext($p) { return strtolower(pathinfo((string)$p, PATHINFO_EXTENSION)); }
+function media_kind($p) {
+    $e = media_ext($p);
+    $video = array('mp4','m4v','mkv','avi','mov','webm','wmv','flv','mpg','mpeg','ts','m2ts','3gp','ogv');
+    $audio = array('mp3','wav','ogg','oga','m4a','aac','flac','opus','wma','aif','aiff','mid','midi');
+    if (in_array($e, $video, true)) return 'video';
+    if (in_array($e, $audio, true)) return 'audio';
+    return '';
+}
+function is_media_file($p) { return media_kind($p) !== ''; }
+function media_mime($p) {
+    $map = array('mp4'=>'video/mp4','m4v'=>'video/mp4','webm'=>'video/webm','mov'=>'video/quicktime',
+        'mkv'=>'video/x-matroska','avi'=>'video/x-msvideo','mpg'=>'video/mpeg','mpeg'=>'video/mpeg',
+        'mp3'=>'audio/mpeg','wav'=>'audio/wav','ogg'=>'audio/ogg','oga'=>'audio/ogg','opus'=>'audio/opus',
+        'm4a'=>'audio/mp4','aac'=>'audio/aac','flac'=>'audio/flac','wma'=>'audio/x-ms-wma');
+    $e = media_ext($p);
+    return isset($map[$e]) ? $map[$e] : 'application/octet-stream';
+}
+function find_tool($which) {
+    static $cache = array();
+    if (isset($cache[$which])) return $cache[$which];
+    $exe = $which . '.exe';
+    $candidates = array();
+    if ($which === 'ffmpeg' && defined('NEXA_FFMPEG') && NEXA_FFMPEG !== '') $candidates[] = NEXA_FFMPEG;
+    if ($which === 'ffprobe' && defined('NEXA_FFPROBE') && NEXA_FFPROBE !== '') $candidates[] = NEXA_FFPROBE;
+    $candidates[] = __DIR__ . '\\tools\\' . $exe;
+    $candidates[] = 'C:\\ffmpeg\\bin\\' . $exe;
+    $candidates[] = 'C:\\Program Files\\ffmpeg\\bin\\' . $exe;
+    $candidates[] = 'C:\\laragon\\bin\\ffmpeg\\bin\\' . $exe;
+    // Instalacion de WinGet (Gyan.FFmpeg) detectada en esta PC:
+    $winget = glob('C:\\Users\\*\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_*\\*\\bin\\' . $exe);
+    if (is_array($winget)) $candidates = array_merge($candidates, $winget);
+    $winget2 = glob('C:\\Users\\*\\AppData\\Local\\Microsoft\\WinGet\\Links\\' . $exe);
+    if (is_array($winget2)) $candidates = array_merge($candidates, $winget2);
+    foreach ($candidates as $c) { if ($c && is_file($c)) { $cache[$which] = $c; return $c; } }
+    // Ultimo recurso: buscar en el PATH con "where".
+    if (function_exists('proc_open')) {
+        $desc = array(0 => array('pipe','r'), 1 => array('pipe','w'), 2 => array('pipe','w'));
+        $proc = @proc_open(array('where', $exe), $desc, $pipes);
+        if (is_resource($proc)) {
+            fclose($pipes[0]);
+            $out = stream_get_contents($pipes[1]); fclose($pipes[1]); fclose($pipes[2]);
+            proc_close($proc);
+            foreach (preg_split('/\r\n|\r|\n/', (string)$out) as $line) {
+                $line = trim($line);
+                if ($line !== '' && is_file($line)) { $cache[$which] = $line; return $line; }
+            }
+        }
+    }
+    $cache[$which] = null;
+    return null;
+}
+function run_proc_args($args, $timeoutSec) {
+    if (!function_exists('proc_open')) return array(null, '', 'proc_open no disponible');
+    $desc = array(0 => array('pipe','r'), 1 => array('pipe','w'), 2 => array('pipe','w'));
+    $proc = @proc_open($args, $desc, $pipes);
+    if (!is_resource($proc)) return array(null, '', 'No se pudo iniciar el proceso');
+    fclose($pipes[0]);
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+    $out = ''; $err = ''; $start = time(); $exit = null; $timedOut = false;
+    while (true) {
+        $out .= stream_get_contents($pipes[1]);
+        $err .= stream_get_contents($pipes[2]);
+        $st = proc_get_status($proc);
+        if (!$st['running']) { $exit = $st['exitcode']; $out .= stream_get_contents($pipes[1]); $err .= stream_get_contents($pipes[2]); break; }
+        if (time() - $start > $timeoutSec) { $timedOut = true; $stp = proc_get_status($proc); if (!empty($stp['pid'])) { @exec('taskkill /PID ' . intval($stp['pid']) . ' /T /F 2>nul'); } proc_terminate($proc, 9); break; }
+        usleep(120000);
+    }
+    fclose($pipes[1]); fclose($pipes[2]);
+    proc_close($proc);
+    if ($timedOut) return array(null, $out, $err . "\n[tiempo agotado: " . $timeoutSec . "s]");
+    return array($exit, $out, $err);
+}
+function run_ffmpeg_fileio($args, $timeoutSec, &$errOut) {
+    // v2.5.3: ffmpeg lanzado desde Apache con TUBERIAS puede quedar
+    // colgado al arrancar en Windows (probado: el mismo comando por
+    // PowerShell tarda 90 ms). Con stdin desde NUL y stdout/stderr a
+    // ARCHIVOS (igual que el trabajador de la cola) no se cuelga.
+    $errOut = '';
+    if (!function_exists('proc_open')) return null;
+    $tmpBase = media_cache_dir() . '\\ffrun-' . substr(md5(uniqid('', true)), 0, 10);
+    $errFile = $tmpBase . '.err'; $outFile = $tmpBase . '.out';
+    $desc = array(
+        0 => array('file', 'NUL', 'r'),
+        1 => array('file', $outFile, 'a'),
+        2 => array('file', $errFile, 'a'),
+    );
+    $proc = @proc_open($args, $desc, $pipes);
+    if (!is_resource($proc)) return null;
+    $start = time(); $exit = null; $timedOut = false;
+    while (true) {
+        $st = proc_get_status($proc);
+        if (!$st['running']) { $exit = $st['exitcode']; break; }
+        if (time() - $start > $timeoutSec) {
+            $timedOut = true;
+            if (!empty($st['pid'])) @exec('taskkill /PID ' . intval($st['pid']) . ' /T /F 2>nul');
+            proc_terminate($proc, 9);
+            break;
+        }
+        usleep(150000);
+    }
+    proc_close($proc);
+    if (is_file($errFile)) { $errOut = (string)@file_get_contents($errFile); @unlink($errFile); }
+    if (is_file($outFile)) @unlink($outFile);
+    if ($timedOut) { $errOut .= "\n[tiempo agotado: " . $timeoutSec . "s]"; return null; }
+    return $exit;
+}
+function media_tools_info() {
+    $ff = find_tool('ffmpeg'); $fp = find_tool('ffprobe');
+    $info = array('ffmpeg' => $ff, 'ffprobe' => $fp, 'ffmpeg_version' => null, 'ffprobe_version' => null);
+    if ($ff) { $r = run_proc_args(array($ff, '-version'), 15); $lines = preg_split('/\r\n|\r|\n/', (string)$r[1]); $info['ffmpeg_version'] = isset($lines[0]) ? $lines[0] : null; }
+    if ($fp) { $r = run_proc_args(array($fp, '-version'), 15); $lines = preg_split('/\r\n|\r|\n/', (string)$r[1]); $info['ffprobe_version'] = isset($lines[0]) ? $lines[0] : null; }
+    $info['ok'] = ($ff !== null && $fp !== null);
+    return $info;
+}
+function media_probe($path) {
+    $fp = find_tool('ffprobe');
+    if (!$fp) return null;
+    $r = run_proc_args(array($fp, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', $path), 30);
+    if ($r[0] !== 0 && trim((string)$r[1]) === '') return null;
+    $j = json_decode((string)$r[1], true);
+    return is_array($j) ? $j : null;
+}
+function media_cache_dir() {
+    $dir = defined('NEXA_MEDIA_CACHE') && NEXA_MEDIA_CACHE !== '' ? NEXA_MEDIA_CACHE : (__DIR__ . '\\media-cache');
+    if (!is_dir($dir)) @mkdir($dir, 0777, true);
+    return $dir;
+}
+function media_thumb_file($path, $t, $kind) {
+    $cache = media_cache_dir();
+    $key = md5($path . '|' . @filemtime($path) . '|' . $t . '|' . $kind);
+    $ext = $kind === 'audio' ? 'png' : 'jpg';
+    $out = $cache . '\\' . $key . '.' . $ext;
+    if (is_file($out) && filesize($out) > 0) return $out;
+    $ff = find_tool('ffmpeg');
+    if (!$ff) return null;
+    if ($kind === 'audio') {
+        $args = array($ff, '-nostdin', '-y', '-i', $path, '-filter_complex', 'showwavespic=s=960x270:colors=0xE8A33D', '-frames:v', '1', $out);
+    } else {
+        $args = array($ff, '-nostdin', '-y', '-ss', (string)max(0, floatval($t)), '-i', $path, '-frames:v', '1', '-vf', 'scale=960:-2', '-q:v', '3', $out);
+    }
+    $errTxt = '';
+    $code = run_ffmpeg_fileio($args, 60, $errTxt);
+    if ($code === 0 && is_file($out) && filesize($out) > 0) return $out;
+    return null;
+}
+
+// ---------- Cola de conversion (v2.5) ----------
+function jobs_dir() {
+    $dir = __DIR__ . '\\media-jobs';
+    if (!is_dir($dir)) @mkdir($dir, 0777, true);
+    return $dir;
+}
+function job_save($job) {
+    $f = jobs_dir() . '\\' . $job['id'] . '.json';
+    $tmp = $f . '.tmp';
+    @file_put_contents($tmp, json_encode($job, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    @rename($tmp, $f);
+}
+function job_load($id) {
+    if (!preg_match('/^[a-f0-9]{12}$/', (string)$id)) return null;
+    $f = jobs_dir() . '\\' . $id . '.json';
+    if (!is_file($f)) return null;
+    $j = json_decode((string)@file_get_contents($f), true);
+    return is_array($j) ? $j : null;
+}
+function job_list_all() {
+    $out = array();
+    $files = glob(jobs_dir() . '\\*.json');
+    if (is_array($files)) {
+        foreach ($files as $f) {
+            $j = json_decode((string)@file_get_contents($f), true);
+            if (is_array($j) && isset($j['id'])) {
+                $j['name'] = basename(isset($j['input']) ? $j['input'] : '');
+                $out[] = $j;
+            }
+        }
+    }
+    usort($out, function($a, $b){ return strcmp((string)$b['created'], (string)$a['created']); });
+    return $out;
+}
+function job_output_for($input, $preset) {
+    $presets = array('mp4'=>'mp4','mp4_720'=>'mp4','webm'=>'webm','gif'=>'gif','mp3'=>'mp3','m4a'=>'m4a','wav'=>'wav','ogg'=>'ogg');
+    $ext = isset($presets[$preset]) ? $presets[$preset] : 'out';
+    $dir = dirname($input);
+    $base = pathinfo($input, PATHINFO_FILENAME);
+    $to = $dir . '\\' . $base . '_nexa.' . $ext;
+    if (is_file($to)) $to = $dir . '\\' . $base . '_nexa-' . date('His') . '.' . $ext;
+    return $to;
+}
+function ensure_worker() {
+    $lock = jobs_dir() . '\\worker.lock';
+    if (is_file($lock)) {
+        $pid = intval(trim((string)@file_get_contents($lock)));
+        if ($pid > 0) {
+            $r = run_proc_args(array('tasklist', '/FI', 'PID eq ' . $pid, '/NH'), 10);
+            if (strpos((string)$r[1], (string)$pid) !== false) return true;
+        }
+    }
+    $php = null;
+    $bins = glob('C:\\laragon\\bin\\php\\*\\php.exe');
+    if (is_array($bins) && count($bins)) $php = $bins[0];
+    if ($php === null && defined('PHP_BINARY') && PHP_BINARY && is_file(PHP_BINARY) && stripos(PHP_BINARY, 'php.exe') !== false) $php = PHP_BINARY;
+    if ($php === null) $php = 'php';
+    $worker = __DIR__ . '\\convert-worker.php';
+    if (!is_file($worker)) return false;
+    $ps = 'Start-Process -WindowStyle Hidden -FilePath ' . "'" . str_replace("'", "''", $php) . "'" .
+          ' -ArgumentList ' . "'" . str_replace("'", "''", $worker) . "'";
+    $desc = array(0 => array('pipe', 'r'), 1 => array('pipe', 'w'), 2 => array('pipe', 'w'));
+    $proc = @proc_open(array('powershell', '-NoProfile', '-Command', $ps), $desc, $pipes);
+    if (is_resource($proc)) {
+        fclose($pipes[0]); fclose($pipes[1]); fclose($pipes[2]);
+        proc_close($proc);
+        return true;
+    }
+    return false;
+}
+
 function rrmdir($dir) {
     foreach (scandir($dir) as $item) {
         if ($item === '.' || $item === '..') continue;
@@ -138,12 +385,17 @@ if (!token_ok()) {
         exit;
     }
     ?>
-    <!doctype html><html lang="es"><head><meta charset="utf-8">
+    <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>Nexa Files - Acceso</title>
-    <style>body{font-family:Segoe UI,Arial,sans-serif;background:#111827;color:#e5e7eb;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-    .box{background:#1f2937;padding:32px;border-radius:12px;width:320px}input{width:100%;padding:10px;margin:12px 0;border-radius:6px;border:1px solid #374151;background:#111827;color:#fff;box-sizing:border-box}
-    button{width:100%;padding:10px;border:0;border-radius:6px;background:#E8A33D;color:#111;font-weight:700;cursor:pointer}.err{color:#f87171}</style></head>
-    <body><form class="box" method="post"><h2>&#9673; Nexa Files</h2>
+    <link rel="stylesheet" href="assets/phosphor/regular/style.css">
+    <link rel="stylesheet" href="assets/phosphor/fill/style.css">
+    <style>body{font-family:"Segoe UI",system-ui,Arial,sans-serif;background:radial-gradient(1000px 600px at 20% -10%,#1e293b,#0b1120 60%);color:#e5e7eb;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+    .box{background:rgba(17,24,39,.92);padding:36px;border-radius:16px;width:340px;border:1px solid #263449;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+    .logo{width:52px;height:52px;border-radius:14px;background:linear-gradient(135deg,#E8A33D,#b45309);display:flex;align-items:center;justify-content:center;font-size:28px;color:#111827;margin-bottom:14px}
+    h2{margin:0 0 4px;font-size:22px}p{color:#94a3b8;font-size:14px}input{width:100%;padding:11px;margin:12px 0;border-radius:8px;border:1px solid #374151;background:#0b1120;color:#fff;box-sizing:border-box}
+    input:focus{outline:2px solid #E8A33D;border-color:transparent}
+    button{width:100%;padding:11px;border:0;border-radius:8px;background:#E8A33D;color:#111;font-weight:700;cursor:pointer;font-size:15px}button:hover{background:#f2b95c}.err{color:#f87171}</style></head>
+    <body><form class="box" method="post"><div class="logo"><i class="ph-fill ph-folder-open"></i></div><h2>Nexa Files</h2>
     <p>Ingresa el token de acceso (esta en <code>config.php</code>).</p>
     <?php if (!empty($loginError)) echo '<p class="err">' . htmlspecialchars($loginError) . '</p>'; ?>
     <input type="password" name="login_token" placeholder="Token" autofocus>
@@ -151,6 +403,11 @@ if (!token_ok()) {
     <?php
     exit;
 }
+
+// Sesion: ya autenticado, se suelta el bloqueo de sesion para que
+// las peticiones largas (streaming, miniaturas, conversiones) no
+// dejen cargando el resto de paginas del mismo navegador (v2.5.2).
+if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
 
 // ---------- Salida API ----------
 $action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'list';
@@ -167,7 +424,7 @@ function api_err($msg, $code = 400) {
 }
 
 // ---------- API / descargas ----------
-if ($isApi || $action === 'download' || $action === 'view') {
+if ($isApi || $action === 'download' || $action === 'view' || $action === 'media_stream' || $action === 'media_thumb') {
     switch ($action) {
         case 'drives': {
             $out = array();
@@ -187,7 +444,10 @@ if ($isApi || $action === 'download' || $action === 'view') {
                 'server' => isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : '',
                 'user' => get_current_user(),
                 'time' => date('Y-m-d H:i:s'),
+                'version' => '2.6.1',
                 'exec_enabled' => NEXA_ALLOW_EXEC,
+                'media' => media_tools_info(),
+                'everything' => array('es_exe' => is_file(__DIR__ . '/es.exe') ? (__DIR__ . '/es.exe') : (is_file('C:\\Program Files\\Everything\\es.exe') ? 'C:\\Program Files\\Everything\\es.exe' : null), 'fallback_nativo' => true),
                 'drives' => $drives));
             break;
         }
@@ -433,8 +693,15 @@ if ($isApi || $action === 'download' || $action === 'view') {
                     if (is_resource($proc)) {
                         fclose($pipes[0]);
                         $stdout = stream_get_contents($pipes[1]); fclose($pipes[1]);
-                        fclose($pipes[2]);
+                        $stderr = stream_get_contents($pipes[2]); fclose($pipes[2]);
                         proc_close($proc);
+                        // v2.6.1: si es.exe esta pero Everything no
+                        // esta corriendo, es.exe escribe "Error 8..."
+                        // en stderr y no devuelve nada: NO es un
+                        // resultado vacio valido, se sigue al respaldo.
+                        if (trim((string)$stdout) === '' && stripos((string)$stderr, 'error') !== false) {
+                            $esExe = null;
+                        } else {
                         $results = array();
                         foreach (preg_split('/\r\n|\r|\n/', (string)$stdout) as $line) {
                             $p = norm_path(trim($line));
@@ -450,13 +717,14 @@ if ($isApi || $action === 'download' || $action === 'view') {
                         api_out(array('ok' => true, 'source' => 'everything-es', 'q' => $q,
                             'total' => count($results) >= $count ? null : count($results),
                             'count' => count($results), 'results' => $results));
+                        }
                     }
                 }
             }
             $bases = array();
             if (NEXA_EVERYTHING_URL !== '') $bases[] = rtrim(NEXA_EVERYTHING_URL, '/');
             $bases[] = 'http://127.0.0.1:70';
-            $bases[] = 'http://192.168.1.10:70';
+            // (v2.6.1: sin IP fija de ninguna LAN: solo esta PC.)
             $bases = array_unique($bases);
             $html = null; $usedBase = null; $lastErr = '';
             foreach ($bases as $base) {
@@ -468,7 +736,37 @@ if ($isApi || $action === 'download' || $action === 'view') {
                 if ($resp !== false && stripos($resp, 'Everything') !== false) { $html = $resp; $usedBase = $base; break; }
                 $lastErr = 'sin respuesta util desde ' . $base;
             }
-            if ($html === null) api_err('Everything no responde (' . $lastErr . '). Revisa que este abierto, con el servidor HTTP habilitado y escuchando en esta PC.');
+            if ($html === null) {
+                // v2.6.1: sin Everything NO se rompe la busqueda:
+                // respaldo nativo recorriendo las unidades (mas
+                // lento, con tope de tiempo). Everything queda como
+                // acelerador opcional, no como requisito.
+                @set_time_limit(0);
+                $results = array(); $deadline = time() + 25; $scanned = 0;
+                foreach (drives_list() as $drv) {
+                    if (time() > $deadline || count($results) >= $count) break;
+                    try {
+                        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($drv, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
+                        foreach ($it as $f) {
+                            $scanned++;
+                            if (($scanned % 1500) === 0 && time() > $deadline) break;
+                            if (stripos($f->getFilename(), $q) !== false) {
+                                $p = norm_path($f->getPathname());
+                                $results[$p] = array('name' => $f->getFilename(), 'path' => $p,
+                                    'type' => $f->isDir() ? 'dir' : 'file',
+                                    'size' => $f->isFile() ? $f->getSize() : null,
+                                    'mtime' => $f->getMTime());
+                                if (count($results) >= $count) break;
+                            }
+                        }
+                    } catch (Exception $e) { }
+                }
+                $results = array_values($results);
+                log_action('esearch', $q . ' [nativo] (' . count($results) . ')');
+                api_out(array('ok' => true, 'source' => 'nativo', 'q' => $q,
+                    'total' => null, 'count' => count($results), 'results' => $results,
+                    'note' => 'Everything no esta instalado o no responde: se uso la busqueda compatible (mas lenta, hasta 25 s por unidad). Para busqueda instantanea instala Everything gratis de voidtools.com y deja que indexe.'));
+            }
             $total = null;
             if (preg_match('/de\s+([\d\.\,]+)\s+resultados/i', $html, $m)) $total = intval(str_replace(array('.', ','), '', $m[1]));
             elseif (preg_match('/of\s+([\d,\.]+)\s+results/i', $html, $m)) $total = intval(str_replace(array('.', ','), '', $m[1]));
@@ -514,6 +812,293 @@ if ($isApi || $action === 'download' || $action === 'view') {
                 'total' => $total, 'count' => count($results), 'results' => $results));
             break;
         }
+        case 'media_tools': {
+            api_out(array_merge(array('ok' => true), media_tools_info()));
+            break;
+        }
+        case 'media_info': {
+            if (!is_file($path)) api_err('No es un archivo: ' . $path, 404);
+            if (!is_media_file($path)) api_err('No es un archivo multimedia reconocido.');
+            $probe = media_probe($path);
+            if ($probe === null) api_err('ffprobe no esta disponible o no pudo leer el archivo. Revisa action=media_tools.', 500);
+            $fmt = isset($probe['format']) ? $probe['format'] : array();
+            log_action('media_info', $path);
+            api_out(array('ok' => true, 'path' => $path, 'kind' => media_kind($path),
+                'size' => @filesize($path), 'format' => $fmt,
+                'streams' => isset($probe['streams']) ? $probe['streams'] : array(),
+                'tools' => media_tools_info()));
+            break;
+        }
+        case 'media_stream': {
+            if (!is_file($path)) { http_response_code(404); echo 'No encontrado'; exit; }
+            $size = filesize($path);
+            $start = 0; $end = $size - 1; $status = 200;
+            if (!empty($_SERVER['HTTP_RANGE']) && preg_match('/bytes=(\d*)-(\d*)/', $_SERVER['HTTP_RANGE'], $m)) {
+                if ($m[1] !== '') $start = intval($m[1]);
+                if ($m[2] !== '') $end = intval($m[2]);
+                if ($start > $end || $start >= $size) { http_response_code(416); header('Content-Range: bytes */' . $size); exit; }
+                if ($end >= $size) $end = $size - 1;
+                $status = 206;
+            }
+            http_response_code($status);
+            header('Content-Type: ' . media_mime($path));
+            header('Accept-Ranges: bytes');
+            header('Content-Length: ' . ($end - $start + 1));
+            if ($status === 206) header('Content-Range: bytes ' . $start . '-' . $end . '/' . $size);
+            header('Content-Disposition: inline; filename="' . basename($path) . '"');
+            $fh = fopen($path, 'rb');
+            if ($fh) {
+                fseek($fh, $start);
+                $left = $end - $start + 1;
+                while ($left > 0 && !feof($fh)) {
+                    $chunk = fread($fh, min(8192, $left));
+                    if ($chunk === false) break;
+                    echo $chunk; flush();
+                    $left -= strlen($chunk);
+                }
+                fclose($fh);
+            }
+            exit;
+        }
+        case 'media_thumb': {
+            if (!is_file($path) || !is_media_file($path)) { http_response_code(404); echo 'No encontrado'; exit; }
+            $t = isset($_REQUEST['t']) ? floatval($_REQUEST['t']) : 2;
+            $kind = media_kind($path);
+            $thumb = media_thumb_file($path, $t, $kind);
+            if ($thumb === null) { http_response_code(500); echo 'No se pudo generar la miniatura (ffmpeg).'; exit; }
+            header('Content-Type: ' . ($kind === 'audio' ? 'image/png' : 'image/jpeg'));
+            header('Content-Length: ' . filesize($thumb));
+            header('Cache-Control: private, max-age=3600');
+            readfile($thumb);
+            exit;
+        }
+        case 'media_convert': {   // POST: path, preset, to(opcional), start, duration
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            if (!is_file($path)) api_err('No es un archivo: ' . $path, 404);
+            if (!is_media_file($path)) api_err('No es un archivo multimedia reconocido.');
+            $ff = find_tool('ffmpeg');
+            if (!$ff) api_err('ffmpeg no encontrado en esta PC. Revisa action=media_tools.', 500);
+            $preset = isset($_POST['preset']) ? strtolower(trim((string)$_POST['preset'])) : 'mp4';
+            $presets = array(
+                'mp4'     => array('ext' => 'mp4',  'args' => array('-c:v','libx264','-preset','veryfast','-crf','23','-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-movflags','+faststart')),
+                'mp4_720' => array('ext' => 'mp4',  'args' => array('-vf','scale=w=1280:h=720:force_original_aspect_ratio=decrease','-c:v','libx264','-preset','veryfast','-crf','23','-pix_fmt','yuv420p','-c:a','aac','-b:a','160k','-movflags','+faststart')),
+                'webm'    => array('ext' => 'webm', 'args' => array('-c:v','libvpx-vp9','-b:v','0','-crf','30','-pix_fmt','yuv420p','-deadline','good','-cpu-used','2','-c:a','libopus','-b:a','128k')),
+                'gif'     => array('ext' => 'gif',  'args' => array('-vf','fps=12,scale=480:-2:flags=lanczos','-loop','0')),
+                'mp3'     => array('ext' => 'mp3',  'args' => array('-vn','-c:a','libmp3lame','-b:a','192k')),
+                'm4a'     => array('ext' => 'm4a',  'args' => array('-vn','-c:a','aac','-b:a','192k')),
+                'wav'     => array('ext' => 'wav',  'args' => array('-vn','-c:a','pcm_s16le')),
+                'ogg'     => array('ext' => 'ogg',  'args' => array('-vn','-c:a','libvorbis','-q:a','5')),
+            );
+            if (!isset($presets[$preset])) api_err('Preset desconocido: ' . $preset . '. Opciones: ' . implode(', ', array_keys($presets)));
+            $cfg = $presets[$preset];
+            $to = isset($_POST['to']) ? norm_path($_POST['to']) : '';
+            if ($to === '') {
+                $base = pathinfo($path, PATHINFO_FILENAME);
+                $dir = dirname($path);
+                $to = $dir . '\\' . $base . '_nexa.' . $cfg['ext'];
+                if (is_file($to)) $to = $dir . '\\' . $base . '_nexa-' . date('His') . '.' . $cfg['ext'];
+            }
+            $args = array($ff, '-nostdin', '-y');
+            $start = isset($_POST['start']) ? trim((string)$_POST['start']) : '';
+            if ($start !== '' && is_numeric($start) && floatval($start) > 0) { $args[] = '-ss'; $args[] = $start; }
+            $args[] = '-i'; $args[] = $path;
+            $dur = isset($_POST['duration']) ? trim((string)$_POST['duration']) : '';
+            if ($dur !== '' && is_numeric($dur) && floatval($dur) > 0) { $args[] = '-t'; $args[] = $dur; }
+            $args = array_merge($args, $cfg['args']);
+            $args[] = $to;
+            @set_time_limit(0);
+            $errTxt = '';
+            $code = run_ffmpeg_fileio($args, 1800, $errTxt);
+            $r = array($code, '', $errTxt);
+            $tail = trim(substr((string)$r[2], -3000));
+            if ($r[0] === 0 && is_file($to) && filesize($to) > 0) {
+                log_action('media_convert', $path . ' -> ' . $to . ' [' . $preset . ']');
+                api_out(array('ok' => true, 'path' => $path, 'preset' => $preset, 'output' => $to,
+                    'size' => filesize($to), 'log_tail' => $tail));
+            }
+            if (is_file($to) && filesize($to) === 0) @unlink($to);
+            api_err('ffmpeg fallo (exit ' . var_export($r[0], true) . '). ' . $tail, 500);
+            break;
+        }
+        case 'media_enqueue': {   // POST: path | paths(JSON), preset, start, duration
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            if (!find_tool('ffmpeg')) api_err('ffmpeg no encontrado en esta PC.', 500);
+            $preset = isset($_POST['preset']) ? strtolower(trim((string)$_POST['preset'])) : 'mp4';
+            $valid = array('mp4','mp4_720','webm','gif','mp3','m4a','wav','ogg');
+            if (!in_array($preset, $valid, true)) api_err('Preset desconocido: ' . $preset);
+            $paths = array();
+            if (!empty($_POST['paths'])) {
+                $dec = json_decode((string)$_POST['paths'], true);
+                if (is_array($dec)) foreach ($dec as $p) $paths[] = norm_path($p);
+            }
+            if ($path !== '') $paths[] = $path;
+            $paths = array_values(array_unique(array_filter($paths)));
+            if (!count($paths)) api_err('Falta path o paths.');
+            $start = isset($_POST['start']) && is_numeric($_POST['start']) ? floatval($_POST['start']) : null;
+            $dur = isset($_POST['duration']) && is_numeric($_POST['duration']) ? floatval($_POST['duration']) : null;
+            $created = array(); $skipped = array();
+            foreach ($paths as $p) {
+                if (!is_file($p) || !is_media_file($p)) { $skipped[] = $p; continue; }
+                $probe = media_probe($p);
+                $total = ($probe && isset($probe['format']['duration'])) ? floatval($probe['format']['duration']) : 0;
+                $job = array(
+                    'id' => substr(md5(uniqid('', true) . $p . microtime(true)), 0, 12),
+                    'input' => $p, 'preset' => $preset,
+                    'output' => job_output_for($p, $preset),
+                    'start' => $start, 'duration' => $dur,
+                    'total_sec' => $total, 'out_sec' => 0,
+                    'size' => @filesize($p), 'out_size' => null,
+                    'status' => 'queued', 'progress' => 0,
+                    'created' => date('Y-m-d H:i:s'), 'started' => null, 'finished' => null,
+                    'pid' => null, 'error' => null,
+                );
+                job_save($job);
+                $created[] = $job;
+            }
+            if (!count($created)) api_err('Ningun archivo valido para convertir (¿son video/audio?).');
+            $worker = ensure_worker();
+            log_action('media_enqueue', count($created) . ' trabajo(s) [' . $preset . '] worker=' . ($worker ? 'si' : 'no'));
+            api_out(array('ok' => true, 'jobs' => $created, 'skipped' => $skipped, 'worker_started' => $worker));
+            break;
+        }
+        case 'media_jobs': {
+            api_out(array('ok' => true, 'jobs' => job_list_all(), 'tools' => media_tools_info()));
+            break;
+        }
+        case 'media_job_cancel': {   // POST: id
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $id = isset($_POST['id']) ? (string)$_POST['id'] : '';
+            $job = job_load($id);
+            if ($job === null) api_err('Trabajo no encontrado.', 404);
+            if ($job['status'] === 'queued') {
+                $job['status'] = 'cancelled'; $job['finished'] = date('Y-m-d H:i:s');
+                job_save($job);
+                log_action('media_job_cancel', $id . ' (en cola)');
+                api_out(array('ok' => true, 'job' => $job));
+            }
+            if ($job['status'] === 'running') {
+                @file_put_contents(jobs_dir() . '\\' . $id . '.cancel', '1');
+                if (!empty($job['pid'])) {
+                    $r = run_proc_args(array('taskkill', '/PID', (string)intval($job['pid']), '/T', '/F'), 15);
+                }
+                log_action('media_job_cancel', $id . ' (en curso)');
+                api_out(array('ok' => true, 'job' => $job, 'cancelling' => true));
+            }
+            api_err('Ese trabajo ya termino (' . $job['status'] . ').');
+            break;
+        }
+        case 'media_job_remove': {   // POST: id
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $id = isset($_POST['id']) ? (string)$_POST['id'] : '';
+            $job = job_load($id);
+            if ($job === null) api_err('Trabajo no encontrado.', 404);
+            if ($job['status'] === 'running' || $job['status'] === 'queued') api_err('Cancela el trabajo antes de quitarlo.');
+            $d = jobs_dir();
+            @unlink($d . '\\' . $id . '.json'); @unlink($d . '\\' . $id . '.log'); @unlink($d . '\\' . $id . '.claim');
+            log_action('media_job_remove', $id);
+            api_out(array('ok' => true));
+            break;
+        }
+        case 'media_jobs_clear': {   // POST: quita terminados (done/error/cancelled)
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $n = 0;
+            foreach (job_list_all() as $j) {
+                if (in_array($j['status'], array('done', 'error', 'cancelled'), true)) {
+                    $d = jobs_dir();
+                    @unlink($d . '\\' . $j['id'] . '.json'); @unlink($d . '\\' . $j['id'] . '.log'); @unlink($d . '\\' . $j['id'] . '.claim');
+                    $n++;
+                }
+            }
+            log_action('media_jobs_clear', $n . ' trabajo(s)');
+            api_out(array('ok' => true, 'removed' => $n));
+            break;
+        }
+        case 'media_job_log': {   // GET: id -> cola del registro ffmpeg
+            $id = isset($_REQUEST['id']) ? (string)$_REQUEST['id'] : '';
+            if (job_load($id) === null) api_err('Trabajo no encontrado.', 404);
+            $f = jobs_dir() . '\\' . $id . '.log';
+            $txt = is_file($f) ? (string)@file_get_contents($f) : '';
+            api_out(array('ok' => true, 'id' => $id, 'log' => substr($txt, -4000)));
+            break;
+        }
+        case 'media_frame': {   // POST: path, t(segundos) -> guarda un .jpg junto al archivo
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            if (!is_file($path) || media_kind($path) !== 'video') api_err('Solo para archivos de video.');
+            $ff = find_tool('ffmpeg');
+            if (!$ff) api_err('ffmpeg no encontrado en esta PC.', 500);
+            $t = isset($_POST['t']) ? floatval($_POST['t']) : 2;
+            $to = dirname($path) . '\\' . pathinfo($path, PATHINFO_FILENAME) . '_frame-' . str_replace('.', '_', (string)$t) . 's.jpg';
+            $errTxt = '';
+            $code = run_ffmpeg_fileio(array($ff, '-nostdin', '-y', '-ss', (string)$t, '-i', $path, '-frames:v', '1', '-q:v', '2', $to), 60, $errTxt);
+            if ($code === 0 && is_file($to) && filesize($to) > 0) {
+                log_action('media_frame', $path . ' @' . $t . 's -> ' . $to);
+                api_out(array('ok' => true, 'output' => $to, 'size' => filesize($to)));
+            }
+            api_err('No se pudo capturar el fotograma. ' . trim(substr((string)$errTxt, -800)), 500);
+            break;
+        }
+        case 'img_info': {   // GET: path -> datos de una imagen (sin ffmpeg)
+            if (!is_file($path)) api_err('El archivo no existe.');
+            $gi = @getimagesize($path);
+            if ($gi === false) api_err('No es una imagen valida.');
+            api_out(array('ok' => true, 'path' => $path, 'w' => $gi[0], 'h' => $gi[1], 'size' => filesize($path)));
+            break;
+        }
+        case 'img_compress': {   // POST: paths(JSON) | path, format, quality, maxwidth -> comprime imagenes (lote)
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $ff = find_tool('ffmpeg');
+            if (!$ff) api_err('ffmpeg no encontrado en esta PC.', 500);
+            $paths = array();
+            if (isset($_POST['paths'])) { $dec = json_decode((string)$_POST['paths'], true); if (is_array($dec)) $paths = $dec; }
+            if (isset($_POST['path']) && is_string($_POST['path']) && $_POST['path'] !== '') $paths[] = $_POST['path'];
+            if (!$paths) api_err('Falta la lista de imagenes (paths).');
+            if (count($paths) > 60) api_err('Demasiadas imagenes de una vez (maximo 60).');
+            $format = isset($_POST['format']) ? strtolower(trim((string)$_POST['format'])) : 'webp';
+            if (!in_array($format, array('webp', 'jpg', 'png'), true)) $format = 'webp';
+            $quality = isset($_POST['quality']) ? intval($_POST['quality']) : 65;
+            $quality = max(5, min(100, $quality));
+            $maxw = isset($_POST['maxwidth']) ? intval($_POST['maxwidth']) : 0;
+            if ($maxw < 0) $maxw = 0;
+            @set_time_limit(0);
+            $results = array();
+            foreach ($paths as $p) {
+                $p = norm_path((string)$p);
+                $row = array('input' => $p, 'ok' => false);
+                if (!is_file($p)) { $row['error'] = 'No existe.'; $results[] = $row; continue; }
+                $gi = @getimagesize($p);
+                if ($gi === false) { $row['error'] = 'No es una imagen valida.'; $results[] = $row; continue; }
+                $row['w'] = $gi[0]; $row['h'] = $gi[1]; $row['size_in'] = filesize($p);
+                $to = dirname($p) . '\\' . pathinfo($p, PATHINFO_FILENAME) . '_opt.' . $format;
+                if (is_file($to)) $to = dirname($p) . '\\' . pathinfo($p, PATHINFO_FILENAME) . '_opt-' . date('His') . '.' . $format;
+                $args = array($ff, '-nostdin', '-y', '-i', $p);
+                if ($maxw > 0 && $gi[0] > $maxw) { $args[] = '-vf'; $args[] = 'scale=' . $maxw . ':-2'; }
+                $args[] = '-frames:v'; $args[] = '1';
+                if ($format === 'jpg') {
+                    $qv = (int)round(31 - ($quality / 100) * 29);
+                    $args[] = '-q:v'; $args[] = (string)max(2, min(31, $qv));
+                } elseif ($format === 'webp') {
+                    $args[] = '-c:v'; $args[] = 'libwebp'; $args[] = '-quality'; $args[] = (string)$quality;
+                } else {
+                    $args[] = '-compression_level'; $args[] = '100';
+                }
+                $args[] = $to;
+                $errTxt = '';
+                $code = run_ffmpeg_fileio($args, 120, $errTxt);
+                if ($code === 0 && is_file($to) && filesize($to) > 0) {
+                    $go = @getimagesize($to);
+                    $row['ok'] = true; $row['output'] = $to; $row['size_out'] = filesize($to);
+                    $row['w_out'] = $go ? $go[0] : null; $row['h_out'] = $go ? $go[1] : null;
+                    $row['saving'] = $row['size_in'] > 0 ? round((1 - $row['size_out'] / $row['size_in']) * 100, 1) : 0;
+                } else {
+                    if (is_file($to) && filesize($to) === 0) @unlink($to);
+                    $row['error'] = 'FFmpeg no pudo comprimirla. ' . trim(substr((string)$errTxt, -300));
+                }
+                $results[] = $row;
+            }
+            log_action('img_compress', count($results) . ' imagen(es) a ' . $format . ' q=' . $quality . ($maxw > 0 ? ' maxw=' . $maxw : ''));
+            api_out(array('ok' => true, 'format' => $format, 'quality' => $quality, 'maxwidth' => $maxw, 'results' => $results));
+            break;
+        }
         default:
             api_err('Accion desconocida: ' . $action);
     }
@@ -521,31 +1106,95 @@ if ($isApi || $action === 'download' || $action === 'view') {
 
 // ---------- Interfaz web ----------
 function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+function icon($name, $fill = false) { return '<i class="' . ($fill ? 'ph-fill' : 'ph') . ' ph-' . $name . '"></i>'; }
 function url_for($params) { return 'index.php?' . http_build_query($params); }
 function page_head($title) {
-    echo '<!doctype html><html lang="es"><head><meta charset="utf-8"><title>' . h($title) . '</title><style>
-    body{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#0f172a;color:#e5e7eb}
-    a{color:#fbbf24;text-decoration:none}a:hover{text-decoration:underline}
-    table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #1f2937;padding:7px 9px;text-align:left}
-    .chip{display:inline-block;background:#1f2937;border:1px solid #374151;border-radius:999px;padding:5px 12px;margin:2px;color:#fbbf24}
-    .bar{background:#1f2937;border:1px solid #374151;border-radius:8px;padding:12px;margin:14px 0}
-    input[type=text],textarea,select{background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:6px;padding:8px;box-sizing:border-box}
+    echo '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' . h($title) . '</title>'
+    . '<link rel="stylesheet" href="assets/phosphor/regular/style.css">'
+    . '<link rel="stylesheet" href="assets/phosphor/fill/style.css">'
+    . '<link rel="stylesheet" href="assets/phosphor/bold/style.css">'
+    . '<style>
+    :root{--bg:#0b1120;--panel:#111827;--panel2:#1f2937;--line:#263449;--txt:#e5e7eb;--mut:#94a3b8;--acc:#E8A33D;--acc2:#f2b95c;--red:#ef4444;--ok:#34d399;--radius:12px}
+    *{box-sizing:border-box}
+    body{font-family:"Segoe UI",system-ui,Arial,sans-serif;margin:0;background:radial-gradient(1100px 500px at 15% -10%,#16233c,var(--bg) 55%);color:var(--txt);min-height:100vh}
+    main,.wrap{max-width:1180px;margin:0 auto;padding:18px 20px 40px}
+    a{color:var(--acc2);text-decoration:none}a:hover{text-decoration:underline}
+    .ph,.ph-fill,.ph-bold{vertical-align:-2px}
+    header.top{position:sticky;top:0;z-index:40;background:rgba(11,17,32,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+    header.top .in{max-width:1180px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+    .brand{display:flex;align-items:center;gap:11px;font-weight:800;font-size:19px;color:var(--txt)}
+    .brand:hover{text-decoration:none}
+    .brand .logo{width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,var(--acc),#b45309);display:flex;align-items:center;justify-content:center;font-size:21px;color:#111827;box-shadow:0 6px 18px rgba(232,163,61,.35)}
+    .brand .ver{font-size:11px;font-weight:700;color:#111827;background:var(--acc);border-radius:999px;padding:2px 8px;letter-spacing:.4px}
+    nav.main{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
+    nav.main a{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--txt);font-size:13.5px;font-weight:600}
+    nav.main a:hover{border-color:var(--acc);color:var(--acc2);text-decoration:none}
+    .drives{display:flex;gap:6px;flex-wrap:wrap;max-width:1180px;margin:0 auto;padding:10px 20px 0}
+    .chip{display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:6px 13px;color:var(--txt);font-size:13.5px;font-weight:600}
+    .chip:hover{border-color:var(--acc);color:var(--acc2);text-decoration:none}
+    .pill{display:inline-flex;align-items:center;gap:5px;background:#2b2110;border:1px solid #57451c;color:var(--acc2);border-radius:999px;padding:2px 9px;font-size:12px;font-weight:700}
+    .bar{background:linear-gradient(180deg,rgba(31,41,55,.55),rgba(17,24,39,.9));background-color:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;margin:16px 0;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+    .bar>strong{font-size:15.5px}
+    table{border-collapse:separate;border-spacing:0;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+    td,th{border-bottom:1px solid #1c2940;padding:9px 11px;text-align:left;font-size:14px;vertical-align:middle}
+    th{background:#0e1626;color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.6px}
+    tr:last-child td{border-bottom:0}
+    tbody tr:hover td,table tr:hover td{background:rgba(232,163,61,.045)}
+    .fname{display:flex;align-items:center;gap:9px;font-weight:600}
+    .fname .fic{font-size:21px;color:var(--acc);flex:none}
+    .fname .fic.img{color:#38bdf8}.fname .fic.vid{color:#f472b6}.fname .fic.aud{color:#a78bfa}.fname .fic.zip{color:#fbbf24}.fname .fic.code{color:#34d399}.fname .fic.doc{color:#93c5fd}
+    .acts{display:flex;gap:5px;flex-wrap:wrap}
+    .act{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);font-size:12.5px;font-weight:600;white-space:nowrap}
+    .act:hover{border-color:var(--acc);color:var(--acc2);text-decoration:none}
+    .act.media{border-color:#57451c;background:#2b2110;color:var(--acc2)}
+    input[type=text],input[type=password],textarea,select{background:#0b1120;color:var(--txt);border:1px solid #374151;border-radius:8px;padding:9px 11px;font-size:14px}
+    input[type=text]:focus,textarea:focus,select:focus{outline:2px solid var(--acc);border-color:transparent}
     input[type=text]{min-width:280px}textarea{width:100%;height:55vh;font-family:Consolas,monospace}
-    button{background:#E8A33D;color:#111;border:0;border-radius:6px;padding:8px 14px;font-weight:700;cursor:pointer}
-    button.danger{background:#b91c1c;color:#fff}button.ghost{background:#374151;color:#e5e7eb}
-    .mut{color:#9ca3af}code{color:#fca5a5}pre{background:#111827;border:1px solid #374151;border-radius:8px;padding:12px;overflow:auto;max-height:60vh}
-    #modal{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center}
-    #modal .box{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:24px;max-width:520px;width:92%}
+    input[type=file]{color:var(--mut)}
+    input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
+    button{background:var(--acc);color:#111;border:0;border-radius:8px;padding:9px 15px;font-weight:700;cursor:pointer;font-size:14px;display:inline-flex;align-items:center;gap:6px}
+    button:hover{background:var(--acc2)}
+    button.danger{background:var(--red);color:#fff}button.danger:hover{background:#f87171}
+    button.ghost{background:var(--panel2);color:var(--txt);border:1px solid var(--line)}button.ghost:hover{border-color:var(--acc);color:var(--acc2)}
+    .mut{color:var(--mut)}.err{color:#f87171}.ok{color:var(--ok)}
+    code{color:#fca5a5;background:rgba(248,113,113,.08);padding:1px 5px;border-radius:5px;font-family:Consolas,monospace;font-size:.92em;word-break:break-all}
+    pre{background:#0b1120;border:1px solid var(--line);border-radius:10px;padding:13px;overflow:auto;max-height:60vh;font-family:Consolas,monospace;font-size:13px}
+    hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+    #modal{position:fixed;inset:0;background:rgba(2,6,16,.75);display:none;align-items:center;justify-content:center;z-index:60}
+    #modal .box{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:26px;max-width:520px;width:92%;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+    .pbar{height:14px;background:#0b1120;border:1px solid var(--line);border-radius:999px;overflow:hidden;min-width:150px}
+    .pfill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#b45309,var(--acc));transition:width .6s ease}
+    .pfill.anim{background-image:linear-gradient(45deg,rgba(255,255,255,.22) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.22) 50%,rgba(255,255,255,.22) 75%,transparent 75%);background-size:14px 14px,100% 100%;animation:stripes .7s linear infinite}
+    @keyframes stripes{from{background-position:0 0,0 0}to{background-position:14px 0,0 0}}
+    #toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#1B2745;border:1px solid var(--amber);color:var(--ink);padding:11px 18px;border-radius:12px;font-size:14px;box-shadow:0 10px 30px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:all .25s;z-index:99;max-width:92vw}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+#toast a{color:var(--amber);font-weight:700}
+.spin{display:inline-block;animation:rot 1s linear infinite}
+    @keyframes rot{to{transform:rotate(360deg)}}
+    .st{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;border:1px solid var(--line);white-space:nowrap}
+    .st.queued{color:#93c5fd}.st.running{color:var(--acc2);border-color:#57451c;background:#2b2110}
+    .st.done{color:var(--ok)}.st.error{color:#f87171}.st.cancelled{color:var(--mut)}
+    @media(max-width:720px){input[type=text]{min-width:0;width:100%}nav.main{margin-left:0}td,th{padding:7px}main,.wrap{padding:12px}}
     </style></head><body>';
 }
 function page_nav() {
-    echo '<h2>&#9673; Nexa Files <span class="mut">v2.3.2</span></h2><p>';
-    foreach (drives_list() as $d) echo '<a class="chip" href="' . h(url_for(array('path' => $d))) . '">' . h($d) . '</a> ';
-    echo '<a class="chip" href="' . h(url_for(array('action' => 'code'))) . '">Editor</a> ';
-    echo '<a class="chip" href="' . h(url_for(array('action' => 'console'))) . '">Consola</a> ';
-    echo '<a class="chip" href="' . h(url_for(array('action' => 'log_ui'))) . '">Registro</a> ';
-    echo '<a class="chip" href="?logout=1">Salir</a></p>';
+    echo '<header class="top"><div class="in">'
+        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.6.1</span></a>'
+        . '<nav class="main">'
+        . '<a href="index.php">' . icon('house') . ' Archivos</a>'
+        . '<a href="' . h(url_for(array('action' => 'code'))) . '">' . icon('code') . ' Editor</a>'
+        . '<a href="' . h(url_for(array('action' => 'media_ui'))) . '">' . icon('film-strip') . ' Multimedia</a>'
+        . '<a href="' . h(url_for(array('action' => 'convert_ui'))) . '">' . icon('arrows-left-right') . ' Convertidor</a>'
+        . '<a href="' . h(url_for(array('action' => 'img_ui'))) . '">' . icon('image') . ' Imágenes</a>'
+        . '<a href="' . h(url_for(array('action' => 'console'))) . '">' . icon('terminal-window') . ' Consola</a>'
+        . '<a href="' . h(url_for(array('action' => 'log_ui'))) . '">' . icon('scroll') . ' Registro</a>'
+        . '<a href="?logout=1">' . icon('sign-out') . ' Salir</a>'
+        . '</nav></div></header>'
+        . '<div class="drives">';
+    foreach (drives_list() as $d) echo '<a class="chip" href="' . h(url_for(array('path' => $d))) . '">' . icon('hard-drive') . ' ' . h($d) . '</a> ';
+    echo '</div><main>';
 }
+function page_foot() { echo '</main></body></html>'; }
 
 // Pantalla propia de confirmacion de borrado (sin confirm() nativo)
 if ($action === 'confirm_delete') {
@@ -628,7 +1277,7 @@ if ($action === 'console') {
     page_nav();
     ?>
     <div class="bar">
-      <strong>Consola de comandos (cmd de Windows)</strong>
+      <strong><i class="ph ph-terminal-window"></i> Consola de comandos (cmd de Windows)</strong>
       <p class="mut">Ejecuta en esta PC con los permisos del usuario de Laragon. Queda registrado en el log.</p>
       <p><input type="text" id="cmd" placeholder="Comando, ej. ipconfig" style="width:70%">
       <input type="text" id="cwd" placeholder="Carpeta (opcional)" style="min-width:180px">
@@ -666,7 +1315,7 @@ if ($action === 'console') {
 if ($action === 'log_ui') {
     page_head('Nexa Files - Registro');
     page_nav();
-    echo '<div class="bar"><strong>Registro de acciones (API)</strong><pre id="log" class="mut">Cargando…</pre></div>';
+    echo '<div class="bar"><strong><i class="ph ph-scroll"></i> Registro de acciones (API)</strong><pre id="log" class="mut">Cargando…</pre></div>';
     echo '<script>fetch("index.php?api=1&action=log&n=200").then(r=>r.json()).then(j=>{document.getElementById("log").textContent = j.ok ? j.lines.join("\n") : ("Error: "+j.error);});</script></body></html>';
     exit;
 }
@@ -691,13 +1340,15 @@ if ($action === 'esearch_ui' || $action === 'search_ui') {
     fetch(url).then(r => r.json()).then(j => {
       var st = document.getElementById('st');
       if (!j.ok) { st.textContent = 'Error: ' + j.error; return; }
-      st.textContent = j.results.length + ' resultado(s)' + (j.total ? ' de ' + j.total + ' en total' : '') + '.';
+      st.textContent = j.results.length + ' resultado(s)' + (j.total ? ' de ' + j.total + ' en total' : '') + '.' + (j.note ? ' ' + j.note : '');
       var tb = document.getElementById('rows');
       j.results.forEach(function(it){
         var parent = it.path.replace(/\\[^\\]+$/, '');
         var acts = '';
         if (it.type === 'dir') acts = '<a href="index.php?path=' + encodeURIComponent(it.path) + '">Abrir</a>';
-        else acts = '<a href="index.php?action=edit&path=' + encodeURIComponent(it.path) + '">Editar</a> · <a href="index.php?action=download&path=' + encodeURIComponent(it.path) + '">Descargar</a>';
+        else { acts = '<a href="index.php?action=edit&path=' + encodeURIComponent(it.path) + '">Editar</a> · <a href="index.php?action=download&path=' + encodeURIComponent(it.path) + '">Descargar</a>';
+          var ext = (it.name.split('.').pop() || '').toLowerCase();
+          if (['mp4','m4v','mkv','avi','mov','webm','wmv','mpg','mpeg','mp3','wav','ogg','m4a','aac','flac','opus'].indexOf(ext) >= 0) acts += ' · <a href="index.php?action=media_ui&path=' + encodeURIComponent(it.path) + '">Multimedia</a>'; }
         acts += ' · <a href="index.php?path=' + encodeURIComponent(parent) + '">Ir a la carpeta</a>';
         var tr = document.createElement('tr');
         tr.innerHTML = '<td>' + esc(it.name) + '</td><td>' + esc(it.path) + '</td><td>' + it.type + '</td><td>' + (it.size === null ? '-' : it.size) + '</td><td>' + acts + '</td>';
@@ -710,20 +1361,421 @@ if ($action === 'esearch_ui' || $action === 'search_ui') {
     exit;
 }
 
+// ============ CONVERTIDOR PROFESIONAL (cola) ============
+if ($action === 'img_ui') {
+    page_head('Nexa Files - Compresor de imagenes');
+    page_nav();
+    $initial = array();
+    if ($path !== '' && is_file($path)) {
+        $gi = @getimagesize($path);
+        if ($gi !== false) $initial[] = array('path' => $path, 'w' => $gi[0], 'h' => $gi[1], 'size' => filesize($path));
+    }
+    ?>
+    <style>
+      .imgwrap{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+      .imgpanel{width:320px;flex-shrink:0}
+      .imgmain{flex:1;min-width:320px}
+      .presets{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+      .presetb{background:var(--panel2);border:1px solid var(--line);color:var(--ink);padding:10px;border-radius:8px;cursor:pointer;font-size:13.5px}
+      .presetb.active{border-color:var(--amber);color:var(--amber);background:rgba(232,163,61,.08)}
+      input[type=range]{width:100%;accent-color:var(--amber)}
+      .savepct{color:#4ADE80;font-weight:800}
+      .growpct{color:var(--red);font-weight:700}
+      td img.thumb{width:54px;height:40px;object-fit:cover;border-radius:6px;border:1px solid var(--line);vertical-align:middle}
+      @media (max-width:900px){.imgpanel{width:100%}}
+    </style>
+    <div class="imgwrap">
+      <div class="bar imgpanel">
+        <strong><i class="ph ph-sliders-horizontal"></i> Compresión de calidad</strong>
+        <div class="presets" style="margin-top:10px">
+          <button type="button" class="presetb" data-q="30">Baja (30%)</button>
+          <button type="button" class="presetb active" data-q="65">Web (65%)</button>
+          <button type="button" class="presetb" data-q="85">Alta (85%)</button>
+          <button type="button" class="presetb" data-q="100">Original (100%)</button>
+        </div>
+        <p style="margin:8px 0 4px"><label>Manual: <b id="qval">65%</b></label>
+        <input type="range" id="quality" min="5" max="100" value="65"></p>
+        <hr>
+        <strong><i class="ph ph-gear-six"></i> Ajustes avanzados</strong>
+        <p style="margin:10px 0 4px"><label>Formato de salida</label><br>
+        <select id="format" style="width:100%">
+          <option value="webp">WebP (recomendado)</option>
+          <option value="jpg">JPEG (universal)</option>
+          <option value="png">PNG (sin pérdida)</option>
+        </select></p>
+        <p style="margin:10px 0 4px"><label>Ancho máximo (píxeles)</label><br>
+        <input type="number" id="maxwidth" min="0" placeholder="0 = tamaño original" style="width:100%"></p>
+        <p class="mut" style="margin:4px 0 0">PNG es sin pérdida: ahí la calidad no aplica; solo el ancho máximo reduce el peso. El resultado se guarda junto a cada original con sufijo <code>_opt</code>.</p>
+      </div>
+      <div class="bar imgmain">
+        <strong><i class="ph ph-images"></i> Imágenes a comprimir</strong>
+        <span class="mut" id="imgcount"></span>
+        <p style="margin:10px 0">
+          <input type="text" id="addpath" placeholder="Ruta completa de una imagen de la PC (ej. F:\Fotos\playa.jpg)" style="min-width:320px">
+          <button class="ghost" onclick="addPath()"><i class="ph ph-plus"></i> Añadir</button>
+          <button onclick="compressAll()" id="btnall"><i class="ph ph-file-image"></i> Comprimir todo</button>
+          <button class="ghost" onclick="clearList()"><i class="ph ph-trash"></i> Vaciar lista</button>
+        </p>
+        <p class="mut" style="margin:0 0 8px">Consejo: en el explorador marca varias imágenes y usa <strong>Comprimir imágenes</strong> en la barra Lote: llegan acá solas.</p>
+        <div id="imgsummary" class="mut" style="margin-bottom:8px"></div>
+        <table>
+          <tr><th></th><th>Archivo</th><th>Resolución</th><th>Original</th><th>Optimizado</th><th>Ahorro</th><th>Acción</th></tr>
+          <tbody id="imgrows"></tbody>
+        </table>
+        <p class="mut" id="imgempty">Todavía no hay imágenes en la lista.</p>
+      </div>
+    </div>
+    <script>
+    var imgList = <?php echo json_encode($initial); ?>;
+    try {
+      var stored = localStorage.getItem('nexa_img_list');
+      if (stored) { JSON.parse(stored).forEach(function(p){ if (!imgList.find(function(x){return x.path===p;})) imgList.push({path:p, w:null, h:null, size:null}); }); localStorage.removeItem('nexa_img_list'); }
+    } catch(e) {}
+    function fmtB(n){ if (n === null || n === undefined) return '…'; if (n === 0) return '0 B'; var i = Math.floor(Math.log(n)/Math.log(1024)); return (n/Math.pow(1024,i)).toFixed(1) + ' ' + ['B','KB','MB','GB'][i]; }
+    function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
+    function render(){
+      var tb = document.getElementById('imgrows'); tb.innerHTML = '';
+      document.getElementById('imgempty').style.display = imgList.length ? 'none' : 'block';
+      document.getElementById('imgcount').textContent = imgList.length ? ' — ' + imgList.length + ' en la lista' : '';
+      imgList.forEach(function(it, ix){
+        var tr = document.createElement('tr');
+        var res = (it.w ? it.w + 'x' + it.h : '…') + (it.w_out ? ' → ' + it.w_out + 'x' + it.h_out : '');
+        var out = it.size_out !== undefined && it.size_out !== null ? '<b>' + fmtB(it.size_out) + '</b>' : '—';
+        var sav = '—';
+        if (it.saving !== undefined && it.saving !== null) sav = it.saving >= 0 ? '<span class="savepct">' + it.saving + '%</span>' : '<span class="growpct">+' + Math.abs(it.saving) + '%</span>';
+        var act = '<a class="act" href="index.php?action=view&path=' + encodeURIComponent(it.path) + '"><i class="ph ph-eye"></i> Ver</a>';
+        if (it.output) act += ' <a class="act" href="index.php?action=download&path=' + encodeURIComponent(it.output) + '"><i class="ph ph-download-simple"></i> Descargar</a>';
+        if (it.error) act += ' <span class="err">' + esc(it.error) + '</span>';
+        act += ' <button class="ghost" onclick="removeItem(' + ix + ')">Quitar</button>';
+        tr.innerHTML = '<td><img class="thumb" src="index.php?action=view&path=' + encodeURIComponent(it.path) + '"></td>'
+          + '<td>' + esc(it.path.split('\\').pop()) + '<br><span class="mut">' + esc(it.path) + '</span></td>'
+          + '<td><span class="pill">' + res + '</span></td>'
+          + '<td>' + fmtB(it.size) + '</td><td>' + out + '</td><td>' + sav + '</td><td>' + act + '</td>';
+        tb.appendChild(tr);
+      });
+      var tin = 0, tout = 0, done = 0;
+      imgList.forEach(function(it){ if (it.size) tin += it.size; if (it.size_out) { tout += it.size_out; done++; } });
+      document.getElementById('imgsummary').innerHTML = done ? ('Optimizadas: <b>' + done + '</b> · Total: ' + fmtB(tin) + ' → <b>' + fmtB(tout) + '</b> (ahorro ' + (tin > 0 ? Math.round((1 - tout/tin) * 100) : 0) + '%)') : '';
+    }
+    function removeItem(ix){ imgList.splice(ix, 1); render(); }
+    function clearList(){ imgList = []; render(); }
+    function addPath(){
+      var v = document.getElementById('addpath').value.trim(); if (!v) return;
+      fetch('index.php?api=1&action=img_info&path=' + encodeURIComponent(v)).then(r => r.json()).then(function(j){
+        if (!j.ok) { alert('No se pudo agregar: ' + (j.error || 'error')); return; }
+        if (!imgList.find(function(x){ return x.path === j.path; })) imgList.push({path: j.path, w: j.w, h: j.h, size: j.size});
+        document.getElementById('addpath').value = ''; render();
+      });
+    }
+    function compressAll(){
+      if (!imgList.length) { alert('La lista está vacía.'); return; }
+      var btn = document.getElementById('btnall'); btn.disabled = true; btn.textContent = 'Comprimiendo…';
+      var body = new URLSearchParams();
+      body.set('action', 'img_compress');
+      body.set('paths', JSON.stringify(imgList.map(function(x){ return x.path; })));
+      body.set('format', document.getElementById('format').value);
+      body.set('quality', document.getElementById('quality').value);
+      body.set('maxwidth', document.getElementById('maxwidth').value || '0');
+      fetch('index.php?api=1', {method: 'POST', body: body}).then(r => r.json()).then(function(j){
+        btn.disabled = false; btn.innerHTML = '<i class="ph ph-file-image"></i> Comprimir todo';
+        if (!j.ok) { alert('Error: ' + (j.error || 'desconocido')); return; }
+        j.results.forEach(function(r){
+          var it = imgList.find(function(x){ return x.path === r.input; });
+          if (it) { it.output = r.output || null; it.size_out = r.size_out || null; it.saving = (r.saving !== undefined ? r.saving : null); it.w_out = r.w_out || null; it.h_out = r.h_out || null; it.error = r.ok ? null : (r.error || 'error'); if (r.size_in) it.size = r.size_in; if (r.w) { it.w = r.w; it.h = r.h; } }
+        });
+        render();
+      }).catch(function(e){ btn.disabled = false; btn.textContent = 'Comprimir todo'; alert('Error de red.'); });
+    }
+    var q = document.getElementById('quality');
+    function syncQ(){ document.getElementById('qval').textContent = q.value + '%'; document.querySelectorAll('.presetb').forEach(function(b){ b.classList.toggle('active', b.getAttribute('data-q') === q.value); }); }
+    q.addEventListener('input', syncQ);
+    document.querySelectorAll('.presetb').forEach(function(b){ b.addEventListener('click', function(){ q.value = b.getAttribute('data-q'); syncQ(); }); });
+    imgList.forEach(function(it){
+      if (it.size === null) fetch('index.php?api=1&action=img_info&path=' + encodeURIComponent(it.path)).then(r => r.json()).then(function(j){ if (j.ok) { it.w = j.w; it.h = j.h; it.size = j.size; render(); } });
+    });
+    render();
+    </script>
+    <?php
+    page_foot();
+    exit;
+}
+
+if ($action === 'convert_ui') {
+    page_head('Nexa Files - Convertidor');
+    page_nav();
+    $tools = media_tools_info();
+    $prefill = is_file($path) ? $path : '';
+    ?>
+    <style>
+    .pbar{height:14px;background:#0b1120;border:1px solid var(--line);border-radius:999px;overflow:hidden;min-width:170px}
+    .pfill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#b45309,var(--acc));transition:width .6s ease;position:relative}
+    .pfill.anim{background-image:linear-gradient(45deg,rgba(255,255,255,.22) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.22) 50%,rgba(255,255,255,.22) 75%,transparent 75%);background-size:14px 14px,100% 100%;animation:stripes .7s linear infinite}
+    @keyframes stripes{from{background-position:0 0,0 0}to{background-position:14px 0,0 0}}
+    .spin{display:inline-block;animation:rot 1s linear infinite}
+    @keyframes rot{to{transform:rotate(360deg)}}
+    .st{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;border:1px solid var(--line)}
+    .st.queued{color:#93c5fd}.st.running{color:var(--acc2);border-color:#57451c;background:#2b2110}
+    .st.done{color:var(--ok)}.st.error{color:#f87171}.st.cancelled{color:var(--mut)}
+    .joblog{display:none;width:100%}
+    </style>
+    <div class="bar">
+      <strong><i class="ph ph-arrows-left-right"></i> Convertidor <span class="pill"><i class="ph ph-queue"></i> Cola profesional</span></strong>
+      <?php if (!$tools['ok']): ?>
+        <p class="err"><i class="ph ph-warning"></i> FFmpeg no esta completo en esta PC: no se puede convertir.</p>
+      <?php else: ?>
+        <p class="mut" style="margin:6px 0 0"><i class="ph ph-check-circle"></i> <?php echo h($tools['ffmpeg_version']); ?></p>
+      <?php endif; ?>
+      <p class="mut">Agrega archivos, elegi el formato y la cola los convierte <strong>uno a uno, en orden</strong>, con progreso en vivo. Podes cancelar cualquier trabajo, incluso el que esta en curso.</p>
+      <p>
+        <input type="text" id="addpath" placeholder="Ruta completa del video o audio" style="min-width:420px" value="<?php echo h($prefill); ?>">
+        <select id="addpreset">
+          <option value="mp4">MP4 (H.264)</option><option value="mp4_720">MP4 720p</option>
+          <option value="webm">WebM</option><option value="gif">GIF</option>
+          <option value="mp3">MP3 (solo audio)</option><option value="m4a">M4A</option>
+          <option value="wav">WAV</option><option value="ogg">OGG</option>
+        </select>
+        <input type="text" id="addstart" placeholder="Desde (seg)" style="min-width:100px;width:110px">
+        <input type="text" id="adddur" placeholder="Duracion (seg)" style="min-width:110px;width:120px">
+        <button id="btnAdd"><i class="ph ph-list-plus"></i> Agregar a la cola</button>
+        <span id="addmsg" class="mut"></span>
+      </p>
+      <p>
+        <button class="ghost" id="btnClear"><i class="ph ph-eraser"></i> Limpiar terminados</button>
+        <span id="summary" class="mut"></span>
+      </p>
+    </div>
+    <div id="jobs"></div>
+    <script>
+    function esc(s){ var d=document.createElement('div'); d.textContent=String(s==null?'':s); return d.innerHTML; }
+    function post(p){ return fetch('index.php?api=1', {method:'POST', body: new URLSearchParams(p)}).then(r=>r.json()); }
+    function fmtSize(n){ if(n==null) return '-'; var u=['B','KB','MB','GB'], i=0; while(n>=1024&&i<3){n/=1024;i++;} return n.toFixed(i?1:0)+' '+u[i]; }
+    function fmtDur(s){ if(!s) return '-'; s=Math.round(+s); var h=Math.floor(s/3600), m=Math.floor((s%3600)/60), ss=s%60; return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0'); }
+    var ST = {
+      queued: '<span class="st queued"><i class="ph ph-clock"></i> En cola</span>',
+      running: '<span class="st running"><i class="ph ph-spinner-gap spin"></i> Convirtiendo</span>',
+      done: '<span class="st done"><i class="ph ph-check-circle"></i> Listo</span>',
+      error: '<span class="st error"><i class="ph ph-x-circle"></i> Error</span>',
+      cancelled: '<span class="st cancelled"><i class="ph ph-stop-circle"></i> Cancelado</span>'
+    };
+    function render(jobs){
+      var el = document.getElementById('jobs');
+      var counts = {queued:0, running:0, done:0, error:0, cancelled:0};
+      jobs.forEach(function(j){ counts[j.status] = (counts[j.status]||0)+1; });
+      document.getElementById('summary').textContent = jobs.length + ' trabajo(s): ' + counts.running + ' en curso, ' + counts.queued + ' en cola, ' + counts.done + ' listos, ' + counts.error + ' con error, ' + counts.cancelled + ' cancelados.';
+      if (!jobs.length) { el.innerHTML = '<div class="bar mut"><i class="ph ph-queue"></i> La cola esta vacia. Agrega el primer archivo arriba, o selecciona varios en el explorador y pulsa Convertir.</div>'; return; }
+      var html = '<table><thead><tr><th>Archivo</th><th>Formato</th><th>Estado</th><th style="width:26%">Progreso</th><th>Tamaño</th><th>Acciones</th></tr></thead><tbody>';
+      jobs.forEach(function(j){
+        var pct = j.status==='done' ? 100 : Math.max(0, Math.min(100, +j.progress||0));
+        var bar = '<div class="pbar"><div class="pfill' + (j.status==='running' ? ' anim' : '') + '" style="width:' + pct + '%"></div></div>'
+          + '<span class="mut">' + (j.status==='running' || j.status==='done' ? pct + '%' : '') + (j.total_sec ? ' · ' + fmtDur(j.out_sec) + ' / ' + fmtDur(j.total_sec) : '') + '</span>';
+        var acts = '';
+        if (j.status==='queued' || j.status==='running') acts += '<button class="ghost" onclick="cancelJob(\'' + j.id + '\')"><i class="ph ph-stop-circle"></i> Cancelar</button> ';
+        if (j.status==='done') acts += '<a class="act" href="index.php?action=download&path=' + encodeURIComponent(j.output) + '"><i class="ph ph-download-simple"></i> Descargar</a> <a class="act media" href="index.php?action=media_ui&path=' + encodeURIComponent(j.output) + '"><i class="ph ph-play-circle"></i> Abrir</a> ';
+        if (j.status==='error') acts += '<button class="ghost" onclick="toggleLog(\'' + j.id + '\')">Registro</button> ';
+        if (j.status==='done' || j.status==='error' || j.status==='cancelled') acts += '<button class="ghost" onclick="removeJob(\'' + j.id + '\')"><i class="ph ph-trash"></i> Quitar</button>';
+        html += '<tr><td><span class="fname"><i class="ph fic vid ph-file-video"></i><span>' + esc(j.name) + '<br><span class="mut" style="font-weight:400;font-size:12px">' + esc(j.input) + (j.status==='done' ? '<br>→ ' + esc(j.output) : '') + (j.error ? '<br><span class="err">' + esc(String(j.error).slice(0,220)) + '</span>' : '') + '</span></span></span></td>'
+          + '<td><span class="pill">' + esc(j.preset.toUpperCase()) + '</span></td>'
+          + '<td>' + (ST[j.status] || esc(j.status)) + '</td>'
+          + '<td>' + bar + '</td>'
+          + '<td>' + fmtSize(j.size) + (j.out_size ? ' → ' + fmtSize(j.out_size) : '') + '</td>'
+          + '<td><span class="acts">' + acts + '</span><pre class="joblog" id="log-' + j.id + '"></pre></td></tr>';
+      });
+      html += '</tbody></table>';
+      el.innerHTML = html;
+    }
+    function refresh(){ fetch('index.php?api=1&action=media_jobs').then(r=>r.json()).then(j=>{ if (j.ok) render(j.jobs); }); }
+    function cancelJob(id){ post({action:'media_job_cancel', id:id}).then(function(){ setTimeout(refresh, 400); }); }
+    function removeJob(id){ post({action:'media_job_remove', id:id}).then(refresh); }
+    function toggleLog(id){
+      var el = document.getElementById('log-' + id);
+      if (el.style.display === 'block') { el.style.display = 'none'; return; }
+      fetch('index.php?api=1&action=media_job_log&id=' + encodeURIComponent(id)).then(r=>r.json()).then(j=>{ el.textContent = j.ok ? j.log : ('Error: ' + j.error); el.style.display = 'block'; });
+    }
+    document.getElementById('btnAdd').onclick = function(){
+      var p = document.getElementById('addpath').value.trim();
+      var msg = document.getElementById('addmsg');
+      if (!p) { msg.textContent = 'Pega la ruta de un archivo.'; return; }
+      var body = {action:'media_enqueue', path:p, preset: document.getElementById('addpreset').value};
+      var s = document.getElementById('addstart').value.trim(), d = document.getElementById('adddur').value.trim();
+      if (s) body.start = s; if (d) body.duration = d;
+      post(body).then(j=>{ msg.textContent = j.ok ? 'Agregado a la cola.' : ('Error: ' + j.error); if (j.ok) refresh(); });
+    };
+    document.getElementById('btnClear').onclick = function(){ post({action:'media_jobs_clear'}).then(refresh); };
+    refresh();
+    setInterval(refresh, 1200);
+    </script>
+    </body></html>
+    <?php
+    exit;
+}
+
+// ============ MULTIMEDIA (FFmpeg) ============
+if ($action === 'media_ui') {
+    page_head('Nexa Files - Multimedia');
+    page_nav();
+    $isFile = is_file($path) && is_media_file($path);
+    $kind = $isFile ? media_kind($path) : '';
+    $tools = media_tools_info();
+    ?>
+    <div class="bar">
+      <strong><i class="ph ph-film-strip"></i> Multimedia <span class="pill">FFmpeg</span></strong>
+      <?php if (!$tools['ok']): ?>
+        <p class="err"><i class="ph ph-warning"></i> ffmpeg/ffprobe no se encontraron completos en esta PC.</p>
+      <?php endif; ?>
+      <p class="mut" style="margin:6px 0 0">
+        <i class="ph ph-scissors"></i> ffmpeg: <code><?php echo h($tools['ffmpeg'] ? $tools['ffmpeg'] : 'no encontrado'); ?></code><br>
+        <i class="ph ph-info"></i> ffprobe: <code><?php echo h($tools['ffprobe'] ? $tools['ffprobe'] : 'no encontrado'); ?></code><br>
+        <span><?php echo h($tools['ffmpeg_version'] ? $tools['ffmpeg_version'] : ''); ?></span>
+      </p>
+    </div>
+    <?php if ($isFile): ?>
+    <div class="bar">
+      <p style="margin:0 0 8px"><i class="ph <?php echo $kind === 'audio' ? 'ph-music-notes' : 'ph-film-slate'; ?>"></i>
+      <strong><?php echo h(basename($path)); ?></strong> <span class="mut"><?php echo h($path); ?> · <?php echo h(fmt_size(@filesize($path))); ?></span></p>
+      <?php if ($kind === 'video'): ?>
+        <video id="player" controls preload="metadata" style="width:100%;max-height:62vh;background:#000;border-radius:10px"
+          poster="<?php echo h(url_for(array('action' => 'media_thumb', 'path' => $path, 't' => '2'))); ?>"
+          src="<?php echo h(url_for(array('action' => 'media_stream', 'path' => $path))); ?>"></video>
+      <?php else: ?>
+        <img alt="Forma de onda" style="width:100%;border-radius:10px;background:#111827" src="<?php echo h(url_for(array('action' => 'media_thumb', 'path' => $path))); ?>">
+        <audio id="player" controls preload="metadata" style="width:100%;margin-top:10px"
+          src="<?php echo h(url_for(array('action' => 'media_stream', 'path' => $path))); ?>"></audio>
+      <?php endif; ?>
+      <div id="minfo" class="mut" style="margin-top:10px">Cargando informacion…</div>
+    </div>
+    <div class="bar">
+      <strong><i class="ph ph-arrows-left-right"></i> Convertir</strong>
+      <p class="mut">El resultado se guarda junto al archivo original, con sufijo <code>_nexa</code>. Cada formato agrega un trabajo a la <strong>cola</strong>: se convierte en segundo plano y podes cancelarlo cuando quieras.</p>
+      <p>
+        <button class="ghost preset" data-p="mp4"><i class="ph ph-film-strip"></i> MP4 (H.264)</button>
+        <button class="ghost preset" data-p="mp4_720"><i class="ph ph-monitor-play"></i> MP4 720p</button>
+        <button class="ghost preset" data-p="webm"><i class="ph ph-globe"></i> WebM</button>
+        <button class="ghost preset" data-p="gif"><i class="ph ph-image"></i> GIF</button>
+        <button class="ghost preset" data-p="mp3"><i class="ph ph-music-notes"></i> MP3 (solo audio)</button>
+        <button class="ghost preset" data-p="m4a"><i class="ph ph-music-note"></i> M4A</button>
+        <button class="ghost preset" data-p="wav"><i class="ph ph-waveform"></i> WAV</button>
+        <button class="ghost preset" data-p="ogg"><i class="ph ph-speaker-high"></i> OGG</button>
+      </p>
+      <p>
+        <label class="mut">Desde (seg) <input type="text" id="cstart" placeholder="0" style="min-width:80px;width:80px"></label>
+        <label class="mut">Duracion (seg) <input type="text" id="cdur" placeholder="todo" style="min-width:80px;width:80px"></label>
+        <span id="cmsg" class="mut"></span>
+      </p>
+      <?php if ($kind === 'video'): ?>
+      <p><strong><i class="ph ph-camera"></i> Fotograma</strong>
+        <label class="mut">Segundo <input type="text" id="ftime" value="2" style="min-width:70px;width:70px"></label>
+        <button class="ghost" id="btnFrame"><i class="ph ph-aperture"></i> Capturar como .jpg</button>
+        <span id="fmsg" class="mut"></span></p>
+      <?php endif; ?>
+      <pre id="cout" style="display:none"></pre>
+    </div>
+    <div class="bar">
+      <strong><i class="ph ph-queue"></i> Cola de conversion</strong>
+      <span class="mut"> — los trabajos avanzan en segundo plano, uno a uno.</span>
+      <p><a class="chip" href="index.php?action=convert_ui"><i class="ph ph-arrows-left-right"></i> Abrir el convertidor completo</a></p>
+      <div id="queue"><span class="mut">Cargando cola…</span></div>
+    </div>
+    <script>
+    var MPATH = <?php echo json_encode($path); ?>;
+    function esc(s){ var d=document.createElement('div'); d.textContent=String(s==null?'':s); return d.innerHTML; }
+    function fmtDur(s){ if(s==null) return '-'; s=Math.round(+s); var h=Math.floor(s/3600), m=Math.floor((s%3600)/60), ss=s%60; return (h?h+':':'') + String(m).padStart(2,'0') + ':' + String(ss).padStart(2,'0'); }
+    fetch('index.php?api=1&action=media_info&path=' + encodeURIComponent(MPATH)).then(r=>r.json()).then(j=>{
+      var el = document.getElementById('minfo');
+      if (!j.ok) { el.textContent = 'Error: ' + j.error; return; }
+      var f = j.format || {}, html = '';
+      html += '<p style="margin:0 0 6px"><i class="ph ph-info"></i> Formato: <strong>' + esc(f.format_long_name || f.format_name || '-') + '</strong>'
+        + ' · Duracion: <strong>' + fmtDur(f.duration) + '</strong>'
+        + ' · Bitrate: <strong>' + (f.bit_rate ? Math.round(f.bit_rate/1000) + ' kbps' : '-') + '</strong></p>';
+      html += '<table><tr><th>Tipo</th><th>Codec</th><th>Detalle</th></tr>';
+      (j.streams||[]).forEach(function(st){
+        var det = '-';
+        if (st.codec_type === 'video') det = (st.width||'?') + 'x' + (st.height||'?') + (st.avg_frame_rate && st.avg_frame_rate !== '0/0' ? ' · ' + esc(st.avg_frame_rate) + ' fps' : '');
+        if (st.codec_type === 'audio') det = (st.sample_rate||'?') + ' Hz · ' + (st.channels||'?') + ' canal(es)';
+        html += '<tr><td>' + esc(st.codec_type) + '</td><td>' + esc(st.codec_long_name || st.codec_name) + '</td><td>' + det + '</td></tr>';
+      });
+      html += '</table>';
+      el.innerHTML = html;
+    });
+    function post(p){ return fetch('index.php?api=1', {method:'POST', body: new URLSearchParams(p)}).then(r=>r.json()); }
+    document.querySelectorAll('.preset').forEach(function(b){
+      b.onclick = function(){
+        var msg = document.getElementById('cmsg'), out = document.getElementById('cout');
+        out.style.display = 'none';
+        var p = {action:'media_enqueue', path: MPATH, preset: b.dataset.p};
+        var s = document.getElementById('cstart').value.trim(), d = document.getElementById('cdur').value.trim();
+        if (s) p.start = s; if (d) p.duration = d;
+        msg.textContent = 'Agregando a la cola…';
+        post(p).then(j=>{
+          msg.innerHTML = j.ok ? '<i class="ph ph-check"></i> En cola: se convierte en segundo plano, mira el progreso abajo.' : ('Error: ' + j.error);
+          refreshQueue();
+        }).catch(e=>{ msg.textContent = 'Error de red: ' + e; });
+      };
+    });
+    var ST2 = {
+      queued: '<span class="st queued"><i class="ph ph-clock"></i> En cola</span>',
+      running: '<span class="st running"><i class="ph ph-spinner-gap spin"></i> Convirtiendo</span>',
+      done: '<span class="st done"><i class="ph ph-check-circle"></i> Listo</span>',
+      error: '<span class="st error"><i class="ph ph-x-circle"></i> Error</span>',
+      cancelled: '<span class="st cancelled"><i class="ph ph-stop-circle"></i> Cancelado</span>'
+    };
+    function cancelJob2(id){ post({action:'media_job_cancel', id:id}).then(function(){ setTimeout(refreshQueue, 400); }); }
+    function refreshQueue(){
+      fetch('index.php?api=1&action=media_jobs').then(r=>r.json()).then(j=>{
+        var el = document.getElementById('queue');
+        if (!j.ok) { el.textContent = 'Error: ' + j.error; return; }
+        if (!j.jobs.length) { el.innerHTML = '<span class="mut">La cola esta vacia.</span>'; return; }
+        var html = '<table><thead><tr><th>Archivo</th><th>Formato</th><th>Estado</th><th style="width:30%">Progreso</th><th></th></tr></thead><tbody>';
+        j.jobs.slice(0, 12).forEach(function(job){
+          var pct = job.status==='done' ? 100 : Math.max(0, Math.min(100, +job.progress||0));
+          html += '<tr><td>' + esc(job.name) + '</td><td><span class="pill">' + esc(job.preset.toUpperCase()) + '</span></td>'
+            + '<td>' + (ST2[job.status] || esc(job.status)) + '</td>'
+            + '<td><div class="pbar"><div class="pfill' + (job.status==='running' ? ' anim' : '') + '" style="width:' + pct + '%"></div></div><span class="mut">' + ((job.status==='running'||job.status==='done') ? pct + '%' : '') + '</span></td>'
+            + '<td>' + ((job.status==='queued'||job.status==='running') ? '<button class="ghost" onclick="cancelJob2(\'' + job.id + '\')"><i class="ph ph-stop-circle"></i> Cancelar</button>' : (job.status==='done' ? '<a class="act" href="index.php?action=download&path=' + encodeURIComponent(job.output) + '">Descargar</a>' : '')) + '</td></tr>';
+        });
+        html += '</tbody></table>';
+        el.innerHTML = html;
+      });
+    }
+    refreshQueue();
+    setInterval(refreshQueue, 1200);
+    var bf = document.getElementById('btnFrame');
+    if (bf) bf.onclick = function(){
+      var t = document.getElementById('ftime').value || '2';
+      post({action:'media_frame', path: MPATH, t: t}).then(j=>{
+        document.getElementById('fmsg').innerHTML = j.ok ? ('<i class="ph ph-check"></i> Guardado: <code>' + esc(j.output) + '</code>') : ('Error: ' + j.error);
+      });
+    };
+    </script>
+    <?php else: ?>
+    <div class="bar">
+      <strong><i class="ph ph-question"></i> Como se usa</strong>
+      <p>Desde el explorador de archivos, cualquier video o audio muestra la accion
+      <span class="pill"><i class="ph ph-film-strip"></i> Multimedia</span>: ahi lo reproducis, ves su informacion
+      tecnica (codec, resolucion, duracion, bitrate), capturas fotogramas y lo convertis a MP4, WebM, GIF, MP3, M4A, WAV u OGG con FFmpeg.</p>
+      <p class="mut">Por API: <code>media_info</code>, <code>media_stream</code>, <code>media_thumb</code>,
+      <code>media_convert</code> (POST, preset) y <code>media_frame</code> (POST, t), siempre con <code>path</code>.</p>
+      <p><a class="chip" href="index.php"><i class="ph ph-folder-open"></i> Ir al explorador</a> <a class="chip" href="index.php?action=convert_ui"><i class="ph ph-arrows-left-right"></i> Abrir el convertidor (cola)</a></p>
+    </div>
+    <?php endif; ?>
+    </body></html>
+    <?php
+    exit;
+}
+
 // ============ EDITOR DE CODIGO (estilo VS Code) ============
 if ($action === 'code') {
     $openPath = is_file($path) ? $path : '';
     $startDir = is_dir($path) ? $path : (is_file($path) ? parent_path($path) : '');
     ?>
-    <!doctype html><html lang="es"><head><meta charset="utf-8"><title>Nexa Code</title><style>
-    *{box-sizing:border-box}body{margin:0;font-family:Segoe UI,Arial,sans-serif;background:#1e1e1e;color:#d4d4d4;height:100vh;display:flex;flex-direction:column}
-    #top{display:flex;align-items:center;gap:8px;background:#252526;padding:6px 10px;border-bottom:1px solid #333;flex-wrap:wrap}
+    <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nexa Code</title><link rel="stylesheet" href="assets/phosphor/regular/style.css"><link rel="stylesheet" href="assets/phosphor/fill/style.css"><style>
+    *{box-sizing:border-box}body{margin:0;font-family:"Segoe UI",system-ui,Arial,sans-serif;background:#0d1526;color:#d4d4d4;height:100vh;display:flex;flex-direction:column}.ph,.ph-fill{vertical-align:-2px}
+    #top{display:flex;align-items:center;gap:8px;background:#111827;padding:8px 12px;border-bottom:1px solid #263449;flex-wrap:wrap}
     #top .logo{color:#E8A33D;font-weight:700}
     button{background:#0e639c;color:#fff;border:0;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
     button.ghost{background:#3c3c3c}button:disabled{opacity:.5;cursor:default}
     input[type=text]{background:#3c3c3c;color:#d4d4d4;border:1px solid #555;border-radius:4px;padding:5px 8px;font-size:12px}
     #main{flex:1;display:flex;min-height:0}
-    #tree{width:290px;background:#252526;border-right:1px solid #333;overflow:auto;padding:6px;font-size:13px}
+    #tree{width:290px;background:#111827;border-right:1px solid #263449;overflow:auto;padding:6px;font-size:13px}
     #tree .node{padding:2px 4px;white-space:nowrap;cursor:pointer;border-radius:3px}
     #tree .node:hover{background:#2a2d2e}#tree .dir{color:#dcb67a}#tree .file{color:#d4d4d4}
     #tree .kids{margin-left:14px;border-left:1px solid #333;padding-left:4px}
@@ -739,20 +1791,20 @@ if ($action === 'code') {
     #hl{pointer-events:none;color:#d4d4d4}
     #ta{background:transparent;color:transparent;caret-color:#fff;resize:none;border:0;outline:0;overflow:auto}
     #ta::selection{background:rgba(38,79,120,.55)}
-    #status{display:flex;gap:16px;background:#007acc;color:#fff;font-size:12px;padding:4px 10px;flex-wrap:wrap}
+    #status{display:flex;gap:16px;background:#b45309;color:#fff;font-size:12px;padding:5px 10px;flex-wrap:wrap}
     .kw{color:#569cd6}.str{color:#ce9178}.com{color:#6a9955;font-style:italic}.num{color:#b5cea8}.var{color:#9cdcfe}.tag{color:#4ec9b0}.fn{color:#dcdcaa}
     #empty{padding:30px;color:#888}
     </style></head><body>
     <div id="top">
-      <span class="logo">&#9673; Nexa Code</span>
-      <button id="btnSave">Guardar (Ctrl+S)</button>
-      <button class="ghost" id="btnNew">Archivo nuevo</button>
+      <span class="logo"><i class="ph-fill ph-code"></i> Nexa Code</span>
+      <button id="btnSave"><i class="ph ph-floppy-disk"></i> Guardar (Ctrl+S)</button>
+      <button class="ghost" id="btnNew"><i class="ph ph-file-plus"></i> Archivo nuevo</button>
       <input type="text" id="newpath" placeholder="Ruta del archivo nuevo" style="display:none;width:320px">
-      <button class="ghost" id="btnFind">Buscar</button>
+      <button class="ghost" id="btnFind"><i class="ph ph-magnifying-glass"></i> Buscar</button>
       <button class="ghost" id="btnWrap">Ajuste de linea</button>
       <button class="ghost" id="btnMinus">A-</button>
       <button class="ghost" id="btnPlus">A+</button>
-      <a href="index.php" style="color:#fbbf24;font-size:12px;margin-left:auto">Volver a Nexa Files</a>
+      <a href="index.php" style="color:#fbbf24;font-size:12.5px;margin-left:auto;font-weight:600"><i class="ph ph-arrow-left"></i> Volver a Nexa Files</a>
     </div>
     <div id="findbar">
       <input type="text" id="fq" placeholder="Buscar">
@@ -971,10 +2023,10 @@ page_nav();
 
 <form method="get" action="index.php" class="bar">
   <input type="hidden" name="action" value="esearch_ui">
-  <strong>Buscar en TODA la PC (Everything):</strong>
+  <strong><i class="ph ph-magnifying-glass"></i> Buscar en TODA la PC (Everything):</strong>
   <input type="text" name="q" placeholder="nombre o parte, ej. chronicles o .apk">
   <button type="submit">Buscar</button>
-  <span class="mut">Instantaneo, usa el indice de Everything.</span>
+  <span class="mut">Instantaneo con Everything; sin el, busqueda compatible (mas lenta).</span>
 </form>
 
 <?php if ($editing !== null): ?>
@@ -995,7 +2047,7 @@ page_nav();
   </script>
 <?php else: ?>
   <div class="bar">
-    <strong>Ruta:</strong> <?php echo $path === '' ? '(unidades)' : h($path); ?>
+    <strong><i class="ph ph-path"></i> Ruta:</strong> <?php echo $path === '' ? '(unidades)' : h($path); ?>
     <?php if ($path !== ''): ?>
       <br><a href="<?php echo h(url_for(array('path' => parent_path($path)))); ?>">&larr; Subir un nivel</a>
       <form method="get" action="index.php" style="display:inline;margin-left:14px">
@@ -1009,11 +2061,18 @@ page_nav();
 
   <?php if ($path !== '' && is_dir($path)): ?>
   <div class="bar">
-    <strong>Lote:</strong>
+    <strong><i class="ph ph-stack"></i> Lote:</strong>
     <input type="text" id="dest" placeholder="Carpeta destino (copiar/mover) o nombre del .zip" style="min-width:320px">
     <button class="ghost" onclick="batch('copy')">Copiar</button>
     <button class="ghost" onclick="batch('rename')">Mover</button>
     <button class="ghost" onclick="batch('zip')">Zip</button>
+    <select id="convpreset" title="Formato de conversion">
+      <option value="mp4">MP4</option><option value="mp4_720">MP4 720p</option><option value="webm">WebM</option>
+      <option value="gif">GIF</option><option value="mp3">MP3</option><option value="m4a">M4A</option>
+      <option value="wav">WAV</option><option value="ogg">OGG</option>
+    </select>
+    <button onclick="batchConvert()"><i class="ph ph-arrows-left-right"></i> Convertir</button>
+    <button class="ghost" onclick="batchImages()"><i class="ph ph-image"></i> Comprimir imágenes</button>
     <button class="ghost" onclick="batch('trash')">Papelera</button>
     <button class="danger" onclick="batchAskDelete()">Borrar…</button>
     <span id="batchmsg" class="mut"></span>
@@ -1024,23 +2083,40 @@ page_nav();
       $full = rtrim($path, '\\') . '\\' . $name;
       $isDir = is_dir($full);
       $isImg = !$isDir && preg_match('/\.(jpe?g|png|gif|webp|bmp|svg)$/i', $name);
+      $kind = $isDir ? '' : media_kind($full);
+      $extL = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+      if ($isDir) { $fic = 'folder'; $ficCls = ''; }
+      elseif ($kind === 'video') { $fic = 'file-video'; $ficCls = 'vid'; }
+      elseif ($kind === 'audio') { $fic = 'file-audio'; $ficCls = 'aud'; }
+      elseif ($isImg) { $fic = 'file-image'; $ficCls = 'img'; }
+      elseif (in_array($extL, array('zip','rar','7z','tar','gz'))) { $fic = 'file-zip'; $ficCls = 'zip'; }
+      elseif (in_array($extL, array('php','js','ts','html','css','py','json','xml','sql','sh','bat','ps1'))) { $fic = 'file-code'; $ficCls = 'code'; }
+      elseif (in_array($extL, array('pdf','doc','docx','txt','md','rtf','odt'))) { $fic = 'file-text'; $ficCls = 'doc'; }
+      else { $fic = 'file'; $ficCls = ''; }
   ?>
     <tr>
       <td><input type="checkbox" class="sel" value="<?php echo h($full); ?>"></td>
-      <td><?php echo $isDir ? '<a href="' . h(url_for(array('path' => $full))) . '">' . h($name) . '</a>' : h($name); ?></td>
-      <td><?php echo $isDir ? 'Carpeta' : 'Archivo'; ?></td>
+      <td><span class="fname"><i class="ph fic <?php echo $ficCls; ?> ph-<?php echo $fic; ?>"></i><?php echo $isDir ? '<a href="' . h(url_for(array('path' => $full))) . '">' . h($name) . '</a>' : h($name); ?></span></td>
+      <td><?php echo $isDir ? 'Carpeta' : ($kind === 'video' ? 'Video' : ($kind === 'audio' ? 'Audio' : 'Archivo')); ?></td>
       <td><?php echo $isDir ? '-' : h(fmt_size(@filesize($full))); ?></td>
       <td><?php echo h(date('Y-m-d H:i', @filemtime($full))); ?></td>
       <td>
         <?php if (!$isDir): ?>
-          <a href="<?php echo h(url_for(array('action' => 'edit', 'path' => $full))); ?>">Editar</a> ·
-          <a href="<?php echo h(url_for(array('action' => 'code', 'path' => $full))); ?>">Código</a> ·
-          <?php if ($isImg) echo '<a href="' . h(url_for(array('action' => 'view', 'path' => $full))) . '">Ver</a> · '; ?>
-          <a href="<?php echo h(url_for(array('action' => 'download', 'path' => $full))); ?>">Descargar</a> ·
+          <span class="acts">
+          <a class="act" href="<?php echo h(url_for(array('action' => 'edit', 'path' => $full))); ?>"><?php echo icon('pencil-simple'); ?>Editar</a>
+          <a class="act" href="<?php echo h(url_for(array('action' => 'code', 'path' => $full))); ?>"><?php echo icon('code'); ?>Código</a>
+          <?php if ($isImg) echo '<a class="act" href="' . h(url_for(array('action' => 'view', 'path' => $full))) . '">' . icon('eye') . 'Ver</a>'; ?>
+          <?php if ($kind !== '') echo '<a class="act media" href="' . h(url_for(array('action' => 'media_ui', 'path' => $full))) . '">' . icon($kind === 'audio' ? 'music-notes' : 'film-strip') . 'Multimedia</a>'; ?>
+          <?php if ($kind === 'video' || ($kind === 'audio' && $extL !== 'mp3')) echo '<button type="button" class="act mp3q" data-p="' . h($full) . '">' . icon('file-audio') . 'A MP3</button>'; ?>
+          <?php if ($isImg) echo '<a class="act" href="' . h(url_for(array('action' => 'img_ui', 'path' => $full))) . '">' . icon('image') . 'Comprimir</a>'; ?>
+          <a class="act" href="<?php echo h(url_for(array('action' => 'download', 'path' => $full))); ?>"><?php echo icon('download-simple'); ?>Descargar</a>
+          </span>
         <?php endif; ?>
-        <a href="<?php echo h(url_for(array('action' => 'copy_form', 'path' => $full))); ?>">Copiar</a> ·
-        <a href="<?php echo h(url_for(array('action' => 'rename_form', 'path' => $full))); ?>">Renombrar</a> ·
-        <a href="<?php echo h(url_for(array('action' => 'confirm_delete', 'path' => $full))); ?>">Borrar</a>
+        <span class="acts">
+        <a class="act" href="<?php echo h(url_for(array('action' => 'copy_form', 'path' => $full))); ?>"><?php echo icon('copy'); ?>Copiar</a>
+        <a class="act" href="<?php echo h(url_for(array('action' => 'rename_form', 'path' => $full))); ?>"><?php echo icon('text-aa'); ?>Renombrar</a>
+        <a class="act" href="<?php echo h(url_for(array('action' => 'confirm_delete', 'path' => $full))); ?>"><?php echo icon('trash'); ?>Borrar</a>
+        </span>
       </td>
     </tr>
   <?php endforeach; ?>
@@ -1048,17 +2124,18 @@ page_nav();
 
   <div class="bar">
     <form id="upform" enctype="multipart/form-data">
-      <strong>Subir archivo a esta carpeta:</strong>
+      <strong><i class="ph ph-upload-simple"></i> Subir archivo a esta carpeta:</strong>
       <input type="file" name="file" required> <button type="submit">Subir</button> <span id="upmsg" class="mut"></span>
     </form>
     <hr>
-    <strong>Crear:</strong>
+    <strong><i class="ph ph-plus"></i> Crear:</strong>
     <input type="text" id="newname" placeholder="nombre (ej. carpeta-nueva o archivo.txt)">
     <button onclick="doCreate('dir')">Carpeta</button>
     <button onclick="doCreate('file')">Archivo vacio</button>
     <span id="crmsg" class="mut"></span>
   </div>
 
+  <div id="toast"></div>
   <div id="modal"><div class="box">
     <h3>Borrar definitivamente</h3>
     <p id="modaltext"></p>
@@ -1071,6 +2148,21 @@ page_nav();
   function post(params){ return fetch('index.php?api=1', {method:'POST', body: new URLSearchParams(params)}).then(r => r.json()); }
   function selected(){ return Array.prototype.map.call(document.querySelectorAll('.sel:checked'), function(c){ return c.value; }); }
   document.getElementById('all').onchange = function(){ var v = this.checked; document.querySelectorAll('.sel').forEach(function(c){ c.checked = v; }); };
+  function toastShow(html){ var t = document.getElementById('toast'); t.innerHTML = html; t.classList.add('show'); setTimeout(function(){ t.classList.remove('show'); }, 6000); }
+  function quickMp3(p){
+    post({action:'media_enqueue', path: p, preset: 'mp3'}).then(function(j){
+      if (j.ok) toastShow('<i class="ph ph-file-audio"></i> <b>En cola a MP3:</b> ' + j.jobs[0].output.split('\\').pop() + ' &nbsp;<a href="index.php?action=convert_ui">Ver Convertidor</a>');
+      else toastShow('No se pudo encolar: ' + (j.error || 'error'));
+    });
+  }
+  document.querySelectorAll('.mp3q').forEach(function(b){ b.addEventListener('click', function(){ quickMp3(b.getAttribute('data-p')); }); });
+  function batchImages(){
+    var items = selected().filter(function(p){ return /\.(jpe?g|png|webp|bmp|gif|tiff?|avif)$/i.test(p); });
+    var msg = document.getElementById('batchmsg');
+    if (!items.length) { msg.textContent = 'Marca al menos una imagen.'; return; }
+    try { localStorage.setItem('nexa_img_list', JSON.stringify(items)); } catch(e) {}
+    location.href = 'index.php?action=img_ui';
+  }
   function batch(act){
     var items = selected();
     var msg = document.getElementById('batchmsg');
@@ -1088,6 +2180,17 @@ page_nav();
       });
     });
     chain.then(function(){ location.reload(); });
+  }
+  function batchConvert(){
+    var items = selected();
+    var msg = document.getElementById('batchmsg');
+    if (!items.length) { msg.textContent = 'Marca al menos un archivo de video/audio.'; return; }
+    msg.textContent = 'Agregando a la cola…';
+    post({action:'media_enqueue', paths: JSON.stringify(items), preset: document.getElementById('convpreset').value}).then(function(j){
+      if (!j.ok) { msg.textContent = 'Error: ' + j.error; return; }
+      var extra = (j.skipped && j.skipped.length) ? ' (' + j.skipped.length + ' omitido(s): no eran multimedia)' : '';
+      msg.innerHTML = 'En cola: ' + j.jobs.length + ' trabajo(s)' + extra + ' — <a href="index.php?action=convert_ui">ver el convertidor</a>';
+    });
   }
   function batchAskDelete(){
     var items = selected();
