@@ -15,7 +15,7 @@ clave pública, sin puertos abiertos a internet y revocable cuando quieras.
 3. **Nexa Files** (carpeta `nexa-files/`) — explorador web + API con
    token: archivos, consola, editor, búsqueda global en la PC
    (instantánea con Everything; sin él, modo compatible), multimedia
-   con FFmpeg, convertidor con cola y compresor de imágenes (v2.6.1).
+   con FFmpeg, convertidor con cola y compresor de imágenes (v2.7.0).
 4. **Red privada Tailscale** — el transporte seguro entre el agente y
    tu PC; nada queda expuesto a internet.
 5. **Puente Android (ADB)** — desde tu PC, el agente llega a tu teléfono

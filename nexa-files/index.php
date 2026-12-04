@@ -1,6 +1,10 @@
 <?php
 // ============================================================
-//  NEXA FILES v2.6.1
+//  NEXA FILES v2.7.0
+//  (v2.7.0: Compartir entre PCs — panel doble contra otra PC
+//  con Nexa Files vinculada por su token: copiar archivos en
+//  ambos sentidos con cola, progreso y cancelacion, sin usar
+//  el recurso compartido de Windows.)
 //  (v2.6.1: la busqueda global NUNCA se rompe sin Everything:
 //   respaldo nativo por unidades con aviso en pantalla; sysinfo
 //   reporta el estado de Everything. Everything y FFmpeg son
@@ -316,6 +320,136 @@ function ensure_worker() {
     return false;
 }
 
+
+// ============================================================
+//  PCs vinculadas (v2.7.0): compartir archivos entre dos PCs
+//  que corren Nexa Files, desde el navegador, sin depender del
+//  recurso compartido de Windows. Las transferencias corren en
+//  segundo plano (peer-worker.php) con progreso y cancelacion.
+//  Los tokens de las PCs vinculadas viven SOLO en el servidor
+//  (peer-jobs\peers.json, carpeta con acceso denegado por web);
+//  jamas viajan al navegador.
+// ============================================================
+function pjobs_dir() {
+    $d = __DIR__ . '\\peer-jobs';
+    if (!is_dir($d)) @mkdir($d, 0777, true);
+    return $d;
+}
+function peers_load() {
+    $f = pjobs_dir() . '\\peers.json';
+    if (!is_file($f)) return array();
+    $j = json_decode((string)@file_get_contents($f), true);
+    return is_array($j) ? $j : array();
+}
+function peers_save_all($peers) {
+    $f = pjobs_dir() . '\\peers.json';
+    $tmp = $f . '.tmp';
+    @file_put_contents($tmp, json_encode(array_values($peers), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    @rename($tmp, $f);
+}
+function peer_find($id) {
+    foreach (peers_load() as $p) { if (isset($p['id']) && $p['id'] === $id) return $p; }
+    return null;
+}
+function peer_public($p) {
+    return array('id' => $p['id'], 'name' => $p['name'], 'url' => $p['url']);
+}
+function peer_api_url($peer, $params) {
+    $base = rtrim(trim((string)$peer['url']), '/');
+    if (!preg_match('/\.php$/i', $base)) $base .= '/index.php';
+    $params = array_merge(array('api' => 1), $params);
+    return $base . '?' . http_build_query($params);
+}
+function peer_api_get($peer, $params, $timeout = 25) {
+    $url = peer_api_url($peer, $params);
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, array(
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 6,
+            CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_HTTPHEADER => array('X-Nexa-Token: ' . $peer['token']),
+        ));
+        $body = curl_exec($ch);
+        $code = intval(curl_getinfo($ch, CURLINFO_RESPONSE_CODE));
+        $err = curl_error($ch);
+        curl_close($ch);
+        if ($body === false) return array(false, 'Sin conexion con la otra PC (' . $err . ')');
+        $j = json_decode((string)$body, true);
+        if ($code === 401) return array(false, 'La otra PC rechazo el token. Revisa el token guardado.');
+        if (!is_array($j)) return array(false, 'Respuesta invalida de la otra PC (HTTP ' . $code . '). ¿La direccion es de un Nexa Files?');
+        if (empty($j['ok'])) return array(false, isset($j['error']) ? $j['error'] : 'Error en la otra PC.');
+        return array(true, $j);
+    }
+    $ctx = stream_context_create(array('http' => array(
+        'method' => 'GET', 'timeout' => $timeout,
+        'header' => 'X-Nexa-Token: ' . $peer['token'],
+        'ignore_errors' => true,
+    )));
+    $body = @file_get_contents($url, false, $ctx);
+    if ($body === false) return array(false, 'Sin conexion con la otra PC.');
+    $j = json_decode((string)$body, true);
+    if (!is_array($j)) return array(false, 'Respuesta invalida de la otra PC.');
+    if (empty($j['ok'])) return array(false, isset($j['error']) ? $j['error'] : 'Error en la otra PC.');
+    return array(true, $j);
+}
+function pjob_save($job) {
+    $f = pjobs_dir() . '\\' . $job['id'] . '.json';
+    $tmp = $f . '.tmp';
+    @file_put_contents($tmp, json_encode($job, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    @rename($tmp, $f);
+}
+function pjob_load($id) {
+    if (!preg_match('/^[a-f0-9]{12}$/', (string)$id)) return null;
+    $f = pjobs_dir() . '\\' . $id . '.json';
+    if (!is_file($f)) return null;
+    $j = json_decode((string)@file_get_contents($f), true);
+    return is_array($j) ? $j : null;
+}
+function pjob_list_all() {
+    $out = array();
+    $files = glob(pjobs_dir() . '\\*.json');
+    if (is_array($files)) {
+        foreach ($files as $f) {
+            if (basename($f) === 'peers.json') continue;
+            $j = json_decode((string)@file_get_contents($f), true);
+            if (is_array($j) && isset($j['id'])) {
+                if (!empty($j['size']) && $j['size'] > 0) $j['progress'] = min(100, round(100 * floatval(isset($j['done']) ? $j['done'] : 0) / floatval($j['size']), 1));
+                $out[] = $j;
+            }
+        }
+    }
+    usort($out, function($a, $b){ return strcmp((string)$b['created'], (string)$a['created']); });
+    return $out;
+}
+function ensure_peer_worker() {
+    $lock = pjobs_dir() . '\\worker.lock';
+    if (is_file($lock)) {
+        $pid = intval(trim((string)@file_get_contents($lock)));
+        if ($pid > 0) {
+            $r = run_proc_args(array('tasklist', '/FI', 'PID eq ' . $pid, '/NH'), 10);
+            if (strpos((string)$r[1], (string)$pid) !== false) return true;
+        }
+    }
+    $php = null;
+    $bins = glob('C:\\laragon\\bin\\php\\*\\php.exe');
+    if (is_array($bins) && count($bins)) $php = $bins[0];
+    if ($php === null && defined('PHP_BINARY') && PHP_BINARY && is_file(PHP_BINARY) && stripos(PHP_BINARY, 'php.exe') !== false) $php = PHP_BINARY;
+    if ($php === null) $php = 'php';
+    $worker = __DIR__ . '\\peer-worker.php';
+    if (!is_file($worker)) return false;
+    $ps = 'Start-Process -WindowStyle Hidden -FilePath ' . "'" . str_replace("'", "''", $php) . "'" .
+          ' -ArgumentList ' . "'" . str_replace("'", "''", $worker) . "'";
+    $desc = array(0 => array('pipe', 'r'), 1 => array('pipe', 'w'), 2 => array('pipe', 'w'));
+    $proc = @proc_open(array('powershell', '-NoProfile', '-Command', $ps), $desc, $pipes);
+    if (is_resource($proc)) {
+        fclose($pipes[0]); fclose($pipes[1]); fclose($pipes[2]);
+        proc_close($proc);
+        return true;
+    }
+    return false;
+}
+
 function rrmdir($dir) {
     foreach (scandir($dir) as $item) {
         if ($item === '.' || $item === '..') continue;
@@ -434,6 +568,145 @@ if ($isApi || $action === 'download' || $action === 'view' || $action === 'media
             api_out(array('ok' => true, 'drives' => $out));
             break;
         }
+        case 'peers': {
+            $out = array();
+            foreach (peers_load() as $p) $out[] = peer_public($p);
+            api_out(array('ok' => true, 'peers' => $out));
+            break;
+        }
+        case 'peer_save': {   // POST: name, url, token, id(opcional)
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $name = isset($_POST['name']) ? trim((string)$_POST['name']) : '';
+            $url = isset($_POST['url']) ? trim((string)$_POST['url']) : '';
+            $tk = isset($_POST['token']) ? trim((string)$_POST['token']) : '';
+            $id = isset($_POST['id']) ? trim((string)$_POST['id']) : '';
+            if ($name === '') api_err('Falta el nombre de la PC.');
+            if (!preg_match('#^https?://#i', $url)) api_err('La direccion debe empezar con http:// o https://');
+            $peers = peers_load();
+            if ($id !== '') {
+                $found = false;
+                foreach ($peers as $i => $p) {
+                    if ($p['id'] === $id) {
+                        $peers[$i]['name'] = $name; $peers[$i]['url'] = $url;
+                        if ($tk !== '') $peers[$i]['token'] = $tk;
+                        $found = true;
+                    }
+                }
+                if (!$found) api_err('PC vinculada no encontrada.', 404);
+            } else {
+                if ($tk === '') api_err('Falta el token de la otra PC.');
+                $peers[] = array('id' => substr(md5(uniqid('', true) . $url), 0, 12), 'name' => $name, 'url' => $url, 'token' => $tk);
+            }
+            peers_save_all($peers);
+            log_action('peer_save', $name . ' -> ' . $url);
+            api_out(array('ok' => true));
+            break;
+        }
+        case 'peer_delete': {   // POST: id
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $id = isset($_POST['id']) ? trim((string)$_POST['id']) : '';
+            $peers = array();
+            foreach (peers_load() as $p) { if ($p['id'] !== $id) $peers[] = $p; }
+            peers_save_all($peers);
+            log_action('peer_delete', $id);
+            api_out(array('ok' => true));
+            break;
+        }
+        case 'peer_ping': {   // GET: peer
+            $peer = peer_find(isset($_REQUEST['peer']) ? (string)$_REQUEST['peer'] : '');
+            if (!$peer) api_err('PC vinculada no encontrada.', 404);
+            list($ok, $res) = peer_api_get($peer, array('action' => 'sysinfo'), 12);
+            if (!$ok) api_err($res, 502);
+            api_out(array('ok' => true, 'host' => isset($res['host']) ? $res['host'] : '', 'version' => isset($res['version']) ? $res['version'] : '', 'os' => isset($res['os']) ? $res['os'] : ''));
+            break;
+        }
+        case 'peer_list': {   // GET: peer, path -> lista remota tal cual
+            $peer = peer_find(isset($_REQUEST['peer']) ? (string)$_REQUEST['peer'] : '');
+            if (!$peer) api_err('PC vinculada no encontrada.', 404);
+            list($ok, $res) = peer_api_get($peer, array('action' => 'list', 'path' => $path));
+            if (!$ok) api_err($res, 502);
+            api_out($res);
+            break;
+        }
+        case 'peer_enqueue': {   // POST: peer, dir(pull|push), items(JSON [{path,name,size}]), dest
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $peer = peer_find(isset($_POST['peer']) ? (string)$_POST['peer'] : '');
+            if (!$peer) api_err('PC vinculada no encontrada.', 404);
+            $dir = isset($_POST['dir']) ? strtolower(trim((string)$_POST['dir'])) : '';
+            if ($dir !== 'pull' && $dir !== 'push') api_err('Direccion invalida.');
+            $dest = isset($_POST['dest']) ? norm_path((string)$_POST['dest']) : '';
+            $items = array();
+            if (!empty($_POST['items'])) {
+                $dec = json_decode((string)$_POST['items'], true);
+                if (is_array($dec)) $items = $dec;
+            }
+            if (!count($items)) api_err('No elegiste archivos.');
+            if ($dir === 'pull') {
+                if ($dest === '' || !is_dir($dest)) api_err('La carpeta destino local no existe.', 404);
+            } else {
+                if ($dest === '') api_err('En la otra PC entra primero a una carpeta destino.');
+            }
+            $created = array(); $skipped = array();
+            foreach ($items as $it) {
+                if (!isset($it['path']) || !isset($it['name'])) { $skipped[] = $it; continue; }
+                $srcPath = norm_path((string)$it['path']);
+                $name = basename((string)$it['name']);
+                if ($dir === 'push') {
+                    if (!is_file($srcPath)) { $skipped[] = $it; continue; }
+                    $size = @filesize($srcPath);
+                    $target = $dest;
+                } else {
+                    $size = isset($it['size']) && is_numeric($it['size']) ? floatval($it['size']) : null;
+                    $target = rtrim($dest, '\\') . '\\' . $name;
+                    if (is_file($target)) $target = rtrim($dest, '\\') . '\\' . pathinfo($name, PATHINFO_FILENAME) . '_nexa-' . date('His') . ($name && strpos($name, '.') !== false ? '.' . pathinfo($name, PATHINFO_EXTENSION) : '');
+                }
+                $job = array(
+                    'id' => substr(md5(uniqid('', true) . $srcPath . microtime(true)), 0, 12),
+                    'peer' => $peer['id'], 'peer_name' => $peer['name'],
+                    'dir' => $dir, 'src' => $srcPath, 'dest' => $target, 'name' => $name,
+                    'size' => $size, 'done' => 0, 'progress' => 0,
+                    'status' => 'queued',
+                    'created' => date('Y-m-d H:i:s'), 'started' => null, 'finished' => null,
+                    'error' => null,
+                );
+                pjob_save($job);
+                $created[] = $job;
+            }
+            $worker = count($created) ? ensure_peer_worker() : false;
+            log_action('peer_enqueue', count($created) . ' archivo(s) ' . $dir . ' con ' . $peer['name'] . ' worker=' . ($worker ? 'si' : 'no'));
+            api_out(array('ok' => true, 'jobs' => $created, 'skipped' => $skipped, 'worker_started' => $worker));
+            break;
+        }
+        case 'peer_jobs': {
+            api_out(array('ok' => true, 'jobs' => pjob_list_all()));
+            break;
+        }
+        case 'peer_job_cancel': {   // POST: id
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $id = isset($_POST['id']) ? (string)$_POST['id'] : '';
+            $job = pjob_load($id);
+            if (!$job) api_err('Trabajo no encontrado.', 404);
+            if ($job['status'] === 'queued') {
+                $job['status'] = 'cancelled'; $job['finished'] = date('Y-m-d H:i:s');
+                pjob_save($job);
+            } elseif ($job['status'] === 'running') {
+                @file_put_contents(pjobs_dir() . '\\' . $id . '.cancel', '1');
+            }
+            api_out(array('ok' => true));
+            break;
+        }
+        case 'peer_jobs_clear': {
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            foreach (pjob_list_all() as $j) {
+                if (in_array($j['status'], array('done', 'error', 'cancelled'), true)) {
+                    @unlink(pjobs_dir() . '\\' . $j['id'] . '.json');
+                    @unlink(pjobs_dir() . '\\' . $j['id'] . '.cancel');
+                }
+            }
+            api_out(array('ok' => true));
+            break;
+        }
+
         case 'sysinfo': {
             $drives = array();
             foreach (drives_list() as $d) $drives[] = array('root' => $d, 'free' => @disk_free_space($d), 'total' => @disk_total_space($d));
@@ -444,7 +717,7 @@ if ($isApi || $action === 'download' || $action === 'view' || $action === 'media
                 'server' => isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : '',
                 'user' => get_current_user(),
                 'time' => date('Y-m-d H:i:s'),
-                'version' => '2.6.1',
+                'version' => '2.7.0',
                 'exec_enabled' => NEXA_ALLOW_EXEC,
                 'media' => media_tools_info(),
                 'everything' => array('es_exe' => is_file(__DIR__ . '/es.exe') ? (__DIR__ . '/es.exe') : (is_file('C:\\Program Files\\Everything\\es.exe') ? 'C:\\Program Files\\Everything\\es.exe' : null), 'fallback_nativo' => true),
@@ -1179,12 +1452,13 @@ function page_head($title) {
 }
 function page_nav() {
     echo '<header class="top"><div class="in">'
-        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.6.1</span></a>'
+        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.7.0</span></a>'
         . '<nav class="main">'
         . '<a href="index.php">' . icon('house') . ' Archivos</a>'
         . '<a href="' . h(url_for(array('action' => 'code'))) . '">' . icon('code') . ' Editor</a>'
         . '<a href="' . h(url_for(array('action' => 'media_ui'))) . '">' . icon('film-strip') . ' Multimedia</a>'
         . '<a href="' . h(url_for(array('action' => 'convert_ui'))) . '">' . icon('arrows-left-right') . ' Convertidor</a>'
+        . '<a href="' . h(url_for(array('action' => 'share_ui'))) . '">' . icon('share-network') . ' Compartir</a>'
         . '<a href="' . h(url_for(array('action' => 'img_ui'))) . '">' . icon('image') . ' Imágenes</a>'
         . '<a href="' . h(url_for(array('action' => 'console'))) . '">' . icon('terminal-window') . ' Consola</a>'
         . '<a href="' . h(url_for(array('action' => 'log_ui'))) . '">' . icon('scroll') . ' Registro</a>'
@@ -1362,6 +1636,239 @@ if ($action === 'esearch_ui' || $action === 'search_ui') {
 }
 
 // ============ CONVERTIDOR PROFESIONAL (cola) ============
+if ($action === 'share_ui') {
+    page_head('Nexa Files - Compartir entre PCs');
+    page_nav();
+    ?>
+    <style>
+      .peerbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+      .peerbar select,.peerbar input{background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:9px 10px;font-size:14px}
+      .dot{width:10px;height:10px;border-radius:50%;background:#64748b;display:inline-block}
+      .dot.ok{background:#4ADE80}.dot.bad{background:#f87171}
+      .panes{display:flex;gap:12px;align-items:stretch}
+      .pane{flex:1;min-width:300px;display:flex;flex-direction:column}
+      .pane .phead{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+      .pane .phead input{flex:1;min-width:140px;background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:8px 10px;font-size:13.5px}
+      .plist{border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:430px;background:var(--panel)}
+      .plist table{width:100%;border-collapse:collapse;font-size:13.5px}
+      .plist td,.plist th{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left}
+      .plist tr.dir{cursor:pointer}
+      .plist tr:hover td{background:rgba(232,163,61,.05)}
+      .midcol{display:flex;flex-direction:column;gap:10px;justify-content:center;min-width:170px}
+      .copybtn{padding:14px 10px;font-size:14.5px}
+      .job{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;background:var(--panel)}
+      .bar2{height:10px;border-radius:6px;background:var(--panel2);overflow:hidden;margin-top:6px}
+      .bar2>div{height:100%;background:linear-gradient(90deg,#E8A33D,#f2b95c);border-radius:6px;transition:width .5s ease}
+      .pform{display:none;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px}
+      .pform.open{display:flex}
+      .pform label{font-size:12.5px;color:var(--muted);display:block;margin-bottom:4px}
+      @media (max-width:900px){.panes{flex-direction:column}.midcol{flex-direction:row}}
+    </style>
+    <div class="bar">
+      <strong><i class="ph ph-share-network"></i> Compartir entre PCs</strong>
+      <p style="margin:6px 0 0;color:var(--muted);font-size:13.5px">Copia archivos entre esta PC y otra que tambien corra Nexa Files, directo desde el navegador — sin depender del recurso compartido de Windows. En la otra PC, abri su Nexa Files para ver su direccion (la URL de su navegador) y su token esta en su <code>config.php</code>.</p>
+    </div>
+    <div class="bar">
+      <div class="peerbar">
+        <label><i class="ph ph-plugs-connected"></i> PC vinculada:
+          <select id="peerSel" style="margin-left:6px"><option value="">— ninguna —</option></select></label>
+        <span id="peerStatus"><span class="dot"></span> <span id="peerStatusTxt">sin probar</span></span>
+        <button type="button" class="btn" id="btnPing"><i class="ph ph-pulse"></i> Probar</button>
+        <button type="button" class="btn" id="btnAdd"><i class="ph ph-plus"></i> Vincular PC</button>
+        <button type="button" class="btn" id="btnDel"><i class="ph ph-trash"></i> Desvincular</button>
+      </div>
+      <form class="pform" id="peerForm">
+        <div><label>Nombre (ej. Laptop)</label><input id="pfName" size="16" required></div>
+        <div><label>Direccion de su Nexa Files</label><input id="pfUrl" size="34" placeholder="http://192.168.1.20/nexa-files/" required></div>
+        <div><label>Token de esa PC</label><input id="pfToken" size="22" type="password" autocomplete="off"></div>
+        <button type="submit" class="btn primary"><i class="ph ph-floppy-disk"></i> Guardar vinculo</button>
+      </form>
+      <div class="panes">
+        <div class="pane">
+          <div class="phead"><strong><i class="ph ph-desktop"></i> Esta PC</strong>
+            <input id="localPath" placeholder="Unidades"><button type="button" class="btn" id="localUp"><i class="ph ph-arrow-up"></i> Subir</button></div>
+          <div class="plist" id="localList"><table><tbody><tr><td>Cargando…</td></tr></tbody></table></div>
+        </div>
+        <div class="midcol">
+          <button type="button" class="btn primary copybtn" id="btnPush">Copiar a la otra PC <i class="ph ph-arrow-right"></i></button>
+          <button type="button" class="btn primary copybtn" id="btnPull"><i class="ph ph-arrow-left"></i> Traer a esta PC</button>
+          <p style="font-size:12.5px;color:var(--muted);margin:0">Marca archivos de un panel y copialos a la carpeta abierta en el otro. Las carpetas completas llegan en la proxima version.</p>
+        </div>
+        <div class="pane">
+          <div class="phead"><strong><i class="ph ph-laptop"></i> <span id="remoteTitle">Otra PC</span></strong>
+            <input id="remotePath" placeholder="Unidades"><button type="button" class="btn" id="remoteUp"><i class="ph ph-arrow-up"></i> Subir</button></div>
+          <div class="plist" id="remoteList"><table><tbody><tr><td>Vincula una PC para ver sus archivos.</td></tr></tbody></table></div>
+        </div>
+      </div>
+    </div>
+    <div class="bar">
+      <strong><i class="ph ph-arrows-left-right"></i> Transferencias</strong>
+      <button type="button" class="btn" id="btnClearJobs" style="float:right"><i class="ph ph-broom"></i> Limpiar terminadas</button>
+      <div id="jobsBox" style="margin-top:10px"><p style="color:var(--muted)">Sin transferencias todavia.</p></div>
+    </div>
+    <script>
+    var API = 'index.php?api=1&action=';
+    var state = { peer: '', localPath: '', remotePath: '', localParent: '', remoteParent: '', peers: [] };
+    function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+    function fmtSize(n){ if(n==null) return '-'; var u=['B','KB','MB','GB','TB'], i=0; n=Number(n); while(n>=1024 && i<4){ n/=1024; i++; } return (i===0?n:Math.round(n*10)/10)+' '+u[i]; }
+    function api(action, opts){
+      opts = opts || {};
+      var url = API + action + (opts.qs ? '&' + opts.qs : '');
+      var init = { method: opts.method || 'GET' };
+      if (opts.body) { init.body = opts.body; }
+      return fetch(url, init).then(function(r){ return r.json(); });
+    }
+    function qs(obj){ return Object.keys(obj).map(function(k){ return encodeURIComponent(k)+'='+encodeURIComponent(obj[k]); }).join('&'); }
+    function renderPane(boxId, data, side){
+      var box = document.getElementById(boxId);
+      if (!data || !data.ok) { box.innerHTML = '<table><tbody><tr><td>' + esc(data && data.error ? data.error : 'Error') + '</td></tr></tbody></table>'; return; }
+      var rows = '';
+      (data.items || []).forEach(function(it){
+        var icon = it.type === 'dir' ? 'ph-folder' : 'ph-file';
+        var check = it.type === 'dir' ? '' : '<input type="checkbox" class="sel" data-side="' + side + '" data-path="' + esc(it.path) + '" data-name="' + esc(it.name) + '" data-size="' + (it.size==null?'':it.size) + '">';
+        rows += '<tr class="' + (it.type === 'dir' ? 'dir' : '') + '" data-side="' + side + '" data-path="' + esc(it.path) + '" data-type="' + it.type + '"><td style="width:26px">' + check + '</td><td><i class="ph ' + icon + '"></i> ' + esc(it.name) + '</td><td style="width:90px;text-align:right">' + (it.type === 'dir' ? '' : fmtSize(it.size)) + '</td></tr>';
+      });
+      box.innerHTML = '<table><tbody>' + (rows || '<tr><td>Carpeta vacia.</td></tr>') + '</tbody></table>';
+      box.querySelectorAll('tr.dir').forEach(function(tr){
+        tr.addEventListener('dblclick', function(){
+          if (side === 'local') loadLocal(tr.getAttribute('data-path')); else loadRemote(tr.getAttribute('data-path'));
+        });
+      });
+    }
+    function loadLocal(path){
+      state.localPath = path || '';
+      document.getElementById('localPath').value = state.localPath;
+      api('list', { qs: qs({ path: state.localPath }) }).then(function(j){
+        state.localParent = j && j.parent != null ? j.parent : '';
+        renderPane('localList', j, 'local');
+      });
+    }
+    function loadRemote(path){
+      if (!state.peer) return;
+      state.remotePath = path || '';
+      document.getElementById('remotePath').value = state.remotePath;
+      api('peer_list', { qs: qs({ peer: state.peer, path: state.remotePath }) }).then(function(j){
+        state.remoteParent = j && j.parent != null ? j.parent : '';
+        renderPane('remoteList', j, 'remote');
+      });
+    }
+    function selected(side){
+      var out = [];
+      document.querySelectorAll('input.sel[data-side="' + side + '"]:checked').forEach(function(c){
+        out.push({ path: c.getAttribute('data-path'), name: c.getAttribute('data-name'), size: c.getAttribute('data-size') === '' ? null : Number(c.getAttribute('data-size')) });
+      });
+      return out;
+    }
+    function enqueue(dir){
+      if (!state.peer) { alert('Primero vincula una PC.'); return; }
+      var items = dir === 'push' ? selected('local') : selected('remote');
+      if (!items.length) { alert('Marca al menos un archivo en el panel de origen.'); return; }
+      var dest = dir === 'push' ? state.remotePath : state.localPath;
+      if (!dest) { alert('En el panel destino entra primero a una carpeta.'); return; }
+      var body = new URLSearchParams();
+      body.set('peer', state.peer); body.set('dir', dir); body.set('dest', dest);
+      body.set('items', JSON.stringify(items));
+      api('peer_enqueue', { method: 'POST', body: body }).then(function(j){
+        if (!j.ok) { alert(j.error || 'Error'); return; }
+        pollJobs();
+        if (dir === 'push') loadRemote(state.remotePath);
+      });
+    }
+    function renderJobs(jobs){
+      var box = document.getElementById('jobsBox');
+      if (!jobs || !jobs.length) { box.innerHTML = '<p style="color:var(--muted)">Sin transferencias todavia.</p>'; return false; }
+      var active = false, html = '';
+      jobs.forEach(function(j){
+        if (j.status === 'queued' || j.status === 'running') active = true;
+        var arrow = j.dir === 'push' ? 'ph-arrow-right' : 'ph-arrow-left';
+        var st = { queued: 'En cola', running: 'Copiando…', done: 'Listo', error: 'Error', cancelled: 'Cancelada' }[j.status] || j.status;
+        html += '<div class="job"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><i class="ph ' + arrow + '"></i> <b>' + esc(j.name) + '</b> <span style="color:var(--muted)">' + esc(j.peer_name) + ' · ' + st + (j.size ? ' · ' + fmtSize(j.done) + ' / ' + fmtSize(j.size) : (j.done ? ' · ' + fmtSize(j.done) : '')) + (j.error ? ' · <span style="color:#f87171">' + esc(j.error) + '</span>' : '') + '</span>'
+          + ((j.status === 'queued' || j.status === 'running') ? '<button type="button" class="btn" data-cancel="' + j.id + '"><i class="ph ph-x"></i> Cancelar</button>' : '')
+          + '</div><div class="bar2"><div style="width:' + (j.progress || 0) + '%"></div></div></div>';
+      });
+      box.innerHTML = html;
+      box.querySelectorAll('[data-cancel]').forEach(function(b){
+        b.addEventListener('click', function(){
+          var body = new URLSearchParams(); body.set('id', b.getAttribute('data-cancel'));
+          api('peer_job_cancel', { method: 'POST', body: body }).then(function(){ pollJobs(); });
+        });
+      });
+      return active;
+    }
+    var jobTimer = null;
+    function pollJobs(){
+      api('peer_jobs').then(function(j){
+        var active = renderJobs(j.jobs || []);
+        if (active && !jobTimer) jobTimer = setInterval(pollJobs, 1500);
+        if (!active && jobTimer) { clearInterval(jobTimer); jobTimer = null; loadLocal(state.localPath); if (state.peer) loadRemote(state.remotePath); }
+      });
+    }
+    function loadPeers(){
+      api('peers').then(function(j){
+        state.peers = j.peers || [];
+        var sel = document.getElementById('peerSel');
+        sel.innerHTML = '<option value="">— ninguna —</option>' + state.peers.map(function(p){ return '<option value="' + p.id + '">' + esc(p.name) + ' (' + esc(p.url) + ')</option>'; }).join('');
+        if (state.peers.length) { sel.value = state.peers[0].id; state.peer = sel.value; onPeerChange(); }
+      });
+    }
+    function onPeerChange(){
+      var p = state.peers.filter(function(x){ return x.id === state.peer; })[0];
+      document.getElementById('remoteTitle').textContent = p ? p.name : 'Otra PC';
+      setStatus('', 'sin probar');
+      if (state.peer) { ping(); loadRemote(''); }
+    }
+    function setStatus(cls, txt){
+      var d = document.querySelector('#peerStatus .dot');
+      d.className = 'dot' + (cls ? ' ' + cls : '');
+      document.getElementById('peerStatusTxt').textContent = txt;
+    }
+    function ping(){
+      if (!state.peer) { setStatus('', 'sin probar'); return; }
+      setStatus('', 'probando…');
+      api('peer_ping', { qs: qs({ peer: state.peer }) }).then(function(j){
+        if (j.ok) setStatus('ok', 'conectada: ' + (j.host || '') + ' · Nexa Files v' + (j.version || '?'));
+        else setStatus('bad', j.error || 'sin conexion');
+      }).catch(function(){ setStatus('bad', 'sin conexion'); });
+    }
+    document.getElementById('peerSel').addEventListener('change', function(){ state.peer = this.value; onPeerChange(); });
+    document.getElementById('btnPing').addEventListener('click', ping);
+    document.getElementById('btnAdd').addEventListener('click', function(){ document.getElementById('peerForm').classList.toggle('open'); });
+    document.getElementById('btnDel').addEventListener('click', function(){
+      if (!state.peer) return;
+      if (!confirm('¿Desvincular esta PC?')) return;
+      var body = new URLSearchParams(); body.set('id', state.peer);
+      api('peer_delete', { method: 'POST', body: body }).then(function(){ state.peer = ''; loadPeers(); });
+    });
+    document.getElementById('peerForm').addEventListener('submit', function(ev){
+      ev.preventDefault();
+      var body = new URLSearchParams();
+      body.set('name', document.getElementById('pfName').value);
+      body.set('url', document.getElementById('pfUrl').value);
+      body.set('token', document.getElementById('pfToken').value);
+      api('peer_save', { method: 'POST', body: body }).then(function(j){
+        if (!j.ok) { alert(j.error || 'Error'); return; }
+        document.getElementById('peerForm').classList.remove('open');
+        loadPeers();
+      });
+    });
+    document.getElementById('btnPush').addEventListener('click', function(){ enqueue('push'); });
+    document.getElementById('btnPull').addEventListener('click', function(){ enqueue('pull'); });
+    document.getElementById('localUp').addEventListener('click', function(){ loadLocal(state.localParent); });
+    document.getElementById('remoteUp').addEventListener('click', function(){ loadRemote(state.remoteParent); });
+    document.getElementById('localPath').addEventListener('keydown', function(ev){ if (ev.key === 'Enter') loadLocal(this.value); });
+    document.getElementById('remotePath').addEventListener('keydown', function(ev){ if (ev.key === 'Enter') loadRemote(this.value); });
+    document.getElementById('btnClearJobs').addEventListener('click', function(){
+      api('peer_jobs_clear', { method: 'POST', body: new URLSearchParams() }).then(function(){ pollJobs(); });
+    });
+    loadLocal('');
+    loadPeers();
+    pollJobs();
+    </script>
+    <?php
+    page_foot();
+    exit;
+}
+
 if ($action === 'img_ui') {
     page_head('Nexa Files - Compresor de imagenes');
     page_nav();
