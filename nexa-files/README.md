@@ -1,5 +1,22 @@
-# Nexa Files v2.7 — control de la PC de Erick vía Laragon
+# Nexa Files v2.8 — control de la PC de Erick vía Laragon
 
+> **v2.8.0 — Compartir sin lenguaje técnico**
+> - La pantalla **Compartir** ahora habla como la gente:
+>   «Buscar computadoras cerca», tocar **Conectar**, y en la
+>   otra PC comparar un **código de 6 dígitos** y tocar
+>   **Permitir**. Nada de IPs ni tokens a mano: la búsqueda
+>   recorre las redes locales de la PC y encuentra las demás
+>   computadoras con Nexa Files (`whoami` público de solo
+>   identidad), y el vínculo se aprueba entre las dos PCs
+>   (`pair_request`/`pair_poll` públicos + decisión humana).
+> - Al aprobar, la PC anfitriona crea una **clave de invitado
+>   exclusiva para esa computadora** (aceptada por `token_ok`
+>   junto a la principal) y la otra la guarda sola en su
+>   servidor. En «¿Quién puede entrar a esta computadora?»
+>   se ve la lista de invitados y se **revoca** el acceso con
+>   un toque. Forma avanzada con código copiable y formulario
+>   manual en la misma pantalla, por si la búsqueda no aplica.
+>
 > **v2.7.0 — Compartir entre PCs (panel doble)**
 > - Nueva pantalla **Compartir** (`action=share_ui`): vincula
 >   otra PC que corra Nexa Files (su dirección + su token, que

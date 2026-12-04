@@ -1,6 +1,10 @@
 <?php
 // ============================================================
-//  NEXA FILES v2.7.0
+//  NEXA FILES v2.8.0
+//  (v2.8.0: Compartir SIN lenguaje tecnico — buscar
+//  computadoras cercanas, conectar con un toque y un codigo
+//  de 6 digitos que se aprueba en la otra PC; acceso de
+//  invitado propio y revocable por computadora.)
 //  (v2.7.0: Compartir entre PCs — panel doble contra otra PC
 //  con Nexa Files vinculada por su token: copiar archivos en
 //  ambos sentidos con cola, progreso y cancelacion, sin usar
@@ -496,7 +500,19 @@ function token_ok() {
         elseif (!empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) $auth = $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
         if (stripos($auth, 'Bearer ') === 0) $given = trim(substr($auth, 7));
     }
-    return $given !== '' && hash_equals(NEXA_TOKEN, $given);
+    if ($given !== '' && hash_equals(NEXA_TOKEN, $given)) return true;
+    if ($given !== '') {
+        $gf = __DIR__ . '\\peer-jobs\\guest-tokens.json';
+        if (is_file($gf)) {
+            $gs = json_decode((string)@file_get_contents($gf), true);
+            if (is_array($gs)) {
+                foreach ($gs as $g) {
+                    if (isset($g['token']) && hash_equals((string)$g['token'], $given)) return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 $isApi = isset($_REQUEST['api']);
@@ -510,6 +526,61 @@ if (isset($_POST['login_token'])) {
     $loginError = 'Token incorrecto.';
 }
 if (isset($_GET['logout'])) { $_SESSION = array(); session_destroy(); header('Location: index.php'); exit; }
+
+
+// ---------- Presentacion entre dos Nexa Files (v2.8.0) ----------
+// whoami / pair_request / pair_poll NO piden token: son la puerta
+// de presentacion para vincular dos computadoras sin saber nada
+// tecnico. La seguridad la dan: (1) Apache solo acepta redes
+// privadas (.htaccess), (2) la aprobacion humana en la otra PC
+// comparando el codigo de 6 digitos, (3) el token que se entrega
+// es nuevo, exclusivo para esa computadora y revocable.
+$pubAction = isset($_REQUEST['action']) ? (string)$_REQUEST['action'] : '';
+if ($isApi && in_array($pubAction, array('whoami', 'pair_request', 'pair_poll'), true)) {
+    header('Content-Type: application/json; charset=utf-8');
+    if ($pubAction === 'whoami') {
+        echo json_encode(array('ok' => true, 'app' => 'nexa-files', 'name' => php_uname('n'), 'version' => '2.8.0'));
+        exit;
+    }
+    $pdir = __DIR__ . '\\peer-jobs';
+    if (!is_dir($pdir)) @mkdir($pdir, 0777, true);
+    $pf = $pdir . '\\pairings.json';
+    $pairings = is_file($pf) ? json_decode((string)@file_get_contents($pf), true) : array();
+    if (!is_array($pairings)) $pairings = array();
+    $now = time();
+    $pairings = array_values(array_filter($pairings, function($x) use ($now) { return isset($x['expires']) && $x['expires'] > $now - 3600; }));
+    if ($pubAction === 'pair_request') {
+        $name = isset($_POST['name']) ? trim((string)$_POST['name']) : '';
+        if ($name === '') $name = 'Una computadora';
+        $pending = 0;
+        foreach ($pairings as $x) { if ($x['status'] === 'pending') $pending++; }
+        if ($pending >= 3) { http_response_code(429); echo json_encode(array('ok' => false, 'error' => 'Hay demasiados pedidos esperando en la otra computadora.')); exit; }
+        $id = bin2hex(random_bytes(16));
+        $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+        $pairings[] = array('id' => $id, 'name' => $name, 'code' => $code, 'status' => 'pending', 'created' => $now, 'expires' => $now + 300, 'token' => null);
+        @file_put_contents($pf, json_encode($pairings), LOCK_EX);
+        echo json_encode(array('ok' => true, 'id' => $id, 'code' => $code));
+        exit;
+    }
+    $id = isset($_REQUEST['id']) ? (string)$_REQUEST['id'] : '';
+    foreach ($pairings as $i => $x) {
+        if ($x['id'] === $id) {
+            if ($x['status'] === 'approved' && !empty($x['token'])) {
+                $tk = $x['token'];
+                $pairings[$i]['token'] = null;
+                $pairings[$i]['status'] = 'consumed';
+                @file_put_contents($pf, json_encode($pairings), LOCK_EX);
+                echo json_encode(array('ok' => true, 'status' => 'approved', 'token' => $tk));
+                exit;
+            }
+            echo json_encode(array('ok' => true, 'status' => $x['status']));
+            exit;
+        }
+    }
+    http_response_code(404);
+    echo json_encode(array('ok' => false, 'error' => 'Pedido no encontrado.'));
+    exit;
+}
 
 if (!token_ok()) {
     if ($isApi) {
@@ -566,6 +637,197 @@ if ($isApi || $action === 'download' || $action === 'view' || $action === 'media
                 $out[] = array('root' => $d, 'free' => @disk_free_space($d), 'total' => @disk_total_space($d));
             }
             api_out(array('ok' => true, 'drives' => $out));
+            break;
+        }
+        case 'discover': {
+            // Busca otras computadoras con Nexa Files en las redes de esta PC.
+            $ips = @gethostbynamel(gethostname());
+            if (!is_array($ips)) $ips = array();
+            $subnets = array();
+            foreach ($ips as $ip) {
+                if (!preg_match('/^(\d+)\.(\d+)\.(\d+)\.\d+$/', $ip, $m)) continue;
+                $priv = ($m[1] === '192' && $m[2] === '168') || $m[1] === '10' || ($m[1] === '172' && intval($m[2]) >= 16 && intval($m[2]) <= 31);
+                if ($priv) $subnets[$m[1] . '.' . $m[2] . '.' . $m[3]] = true;
+            }
+            $found = array();
+            if (function_exists('curl_multi_init') && count($subnets)) {
+                $targets = array();
+                foreach (array_keys($subnets) as $sn) {
+                    for ($i = 1; $i <= 254; $i++) $targets[] = $sn . '.' . $i;
+                }
+                $mh = curl_multi_init();
+                $handles = array();
+                $window = 40; $idx = 0; $total = count($targets);
+                $addNext = function() use (&$idx, $total, $targets, $mh, &$handles) {
+                    while ($idx < $total && count($handles) < 40) {
+                        $ip = $targets[$idx++];
+                        $ch = curl_init('http://' . $ip . '/nexa-files/index.php?api=1&action=whoami');
+                        curl_setopt_array($ch, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT_MS => 500, CURLOPT_TIMEOUT_MS => 900));
+                        curl_multi_add_handle($mh, $ch);
+                        $handles[spl_object_id($ch)] = array($ch, $ip);
+                    }
+                };
+                $addNext();
+                while (count($handles)) {
+                    curl_multi_exec($mh, $running);
+                    curl_multi_select($mh, 0.2);
+                    while ($info = curl_multi_info_read($mh)) {
+                        $ch = $info['handle'];
+                        $key = spl_object_id($ch);
+                        $ip = $handles[$key][1];
+                        $body = curl_multi_getcontent($ch);
+                        $j = is_string($body) ? json_decode($body, true) : null;
+                        if (is_array($j) && isset($j['app']) && $j['app'] === 'nexa-files' && !in_array($ip, $ips, true)) {
+                            $found[] = array('name' => isset($j['name']) ? $j['name'] : $ip, 'url' => 'http://' . $ip . '/nexa-files/', 'version' => isset($j['version']) ? $j['version'] : '');
+                        }
+                        curl_multi_remove_handle($mh, $ch);
+                        curl_close($ch);
+                        unset($handles[$key]);
+                    }
+                    $addNext();
+                }
+                curl_multi_close($mh);
+            }
+            api_out(array('ok' => true, 'found' => $found, 'scanned' => count($subnets)));
+            break;
+        }
+        case 'pair_start': {   // POST: url -> pide vinculo a la otra PC y devuelve el codigo
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $url = isset($_POST['url']) ? trim((string)$_POST['url']) : '';
+            if (!preg_match('#^https?://#i', $url)) api_err('Direccion invalida.');
+            $fakePeer = array('url' => $url, 'token' => '');
+            list($okW, $who) = peer_api_get($fakePeer, array('action' => 'whoami'), 8);
+            if (!$okW || !isset($who['app'])) api_err('Esa computadora no responde como Nexa Files.', 502);
+            $base = rtrim($url, '/');
+            if (!preg_match('/\.php$/i', $base)) $base .= '/index.php';
+            $resp = null;
+            if (function_exists('curl_init')) {
+                $ch = curl_init($base . '?api=1&action=pair_request');
+                curl_setopt_array($ch, array(CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 6, CURLOPT_TIMEOUT => 12, CURLOPT_POSTFIELDS => array('name' => php_uname('n'))));
+                $body = curl_exec($ch);
+                curl_close($ch);
+                $resp = is_string($body) ? json_decode($body, true) : null;
+            }
+            if (!is_array($resp) || empty($resp['ok'])) api_err(isset($resp['error']) ? $resp['error'] : 'La otra computadora no acepto el pedido.', 502);
+            $out = array('id' => $resp['id'], 'code' => $resp['code'], 'url' => $url, 'name' => isset($who['name']) ? $who['name'] : $url);
+            @file_put_contents(pjobs_dir() . '\\pair-out.json', json_encode($out), LOCK_EX);
+            log_action('pair_start', $out['name']);
+            api_out(array('ok' => true, 'code' => $resp['code'], 'name' => $out['name']));
+            break;
+        }
+        case 'pair_status': {   // consulta si la otra PC ya aprobo; si si, guarda el vinculo solo
+            $f = pjobs_dir() . '\\pair-out.json';
+            if (!is_file($f)) api_out(array('ok' => true, 'status' => 'none'));
+            $out = json_decode((string)@file_get_contents($f), true);
+            if (!is_array($out)) api_out(array('ok' => true, 'status' => 'none'));
+            $fakePeer = array('url' => $out['url'], 'token' => '');
+            $url = peer_api_url($fakePeer, array('action' => 'pair_poll', 'id' => $out['id']));
+            $j = null;
+            if (function_exists('curl_init')) {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, array(CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 6, CURLOPT_TIMEOUT => 12));
+                $body = curl_exec($ch);
+                curl_close($ch);
+                $j = is_string($body) ? json_decode($body, true) : null;
+            }
+            if (!is_array($j) || empty($j['ok'])) api_out(array('ok' => true, 'status' => 'pending'));
+            if ($j['status'] === 'approved' && !empty($j['token'])) {
+                $peers = peers_load();
+                $peers[] = array('id' => substr(md5(uniqid('', true) . $out['url']), 0, 12), 'name' => $out['name'], 'url' => $out['url'], 'token' => $j['token']);
+                peers_save_all($peers);
+                @unlink($f);
+                log_action('pair_done', $out['name']);
+                api_out(array('ok' => true, 'status' => 'ready', 'name' => $out['name']));
+            }
+            if ($j['status'] === 'rejected' || $j['status'] === 'consumed') {
+                @unlink($f);
+                api_out(array('ok' => true, 'status' => $j['status']));
+            }
+            api_out(array('ok' => true, 'status' => 'pending', 'code' => $out['code']));
+            break;
+        }
+        case 'pair_pending': {   // pedidos que OTRAS pcs hicieron a ESTA
+            $pf = pjobs_dir() . '\\pairings.json';
+            $pairings = is_file($pf) ? json_decode((string)@file_get_contents($pf), true) : array();
+            if (!is_array($pairings)) $pairings = array();
+            $now = time();
+            $out = array();
+            foreach ($pairings as $x) {
+                if ($x['status'] === 'pending' && $x['expires'] > $now) $out[] = array('id' => $x['id'], 'name' => $x['name'], 'code' => $x['code']);
+            }
+            api_out(array('ok' => true, 'pending' => $out));
+            break;
+        }
+        case 'pair_decide': {   // POST: id, allow -> aprueba o rechaza un pedido entrante
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $id = isset($_POST['id']) ? (string)$_POST['id'] : '';
+            $allow = !empty($_POST['allow']);
+            $pf = pjobs_dir() . '\\pairings.json';
+            $pairings = is_file($pf) ? json_decode((string)@file_get_contents($pf), true) : array();
+            if (!is_array($pairings)) $pairings = array();
+            $done = false;
+            foreach ($pairings as $i => $x) {
+                if ($x['id'] === $id && $x['status'] === 'pending') {
+                    if ($allow) {
+                        $tk = bin2hex(random_bytes(20));
+                        $gf = pjobs_dir() . '\\guest-tokens.json';
+                        $gs = is_file($gf) ? json_decode((string)@file_get_contents($gf), true) : array();
+                        if (!is_array($gs)) $gs = array();
+                        $gs[] = array('id' => substr(md5(uniqid('', true)), 0, 12), 'name' => $x['name'], 'token' => $tk, 'created' => date('Y-m-d H:i:s'));
+                        @file_put_contents($gf, json_encode($gs), LOCK_EX);
+                        $pairings[$i]['status'] = 'approved';
+                        $pairings[$i]['token'] = $tk;
+                    } else {
+                        $pairings[$i]['status'] = 'rejected';
+                    }
+                    $done = true;
+                }
+            }
+            if (!$done) api_err('Ese pedido ya no esta esperando.', 404);
+            @file_put_contents($pf, json_encode($pairings), LOCK_EX);
+            log_action('pair_decide', ($allow ? 'permitido ' : 'rechazado ') . $id);
+            api_out(array('ok' => true));
+            break;
+        }
+        case 'guests': {   // computadoras autorizadas a entrar a ESTA
+            $gf = pjobs_dir() . '\\guest-tokens.json';
+            $gs = is_file($gf) ? json_decode((string)@file_get_contents($gf), true) : array();
+            if (!is_array($gs)) $gs = array();
+            $out = array();
+            foreach ($gs as $g) $out[] = array('id' => $g['id'], 'name' => $g['name'], 'created' => isset($g['created']) ? $g['created'] : '');
+            api_out(array('ok' => true, 'guests' => $out));
+            break;
+        }
+        case 'guest_revoke': {   // POST: id -> le quita el acceso a una computadora invitada
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $id = isset($_POST['id']) ? (string)$_POST['id'] : '';
+            $gf = pjobs_dir() . '\\guest-tokens.json';
+            $gs = is_file($gf) ? json_decode((string)@file_get_contents($gf), true) : array();
+            if (!is_array($gs)) $gs = array();
+            $gs = array_values(array_filter($gs, function($g) use ($id) { return $g['id'] !== $id; }));
+            @file_put_contents($gf, json_encode($gs), LOCK_EX);
+            api_out(array('ok' => true));
+            break;
+        }
+        case 'my_link_code': {   // codigo de vinculo de ESTA pc (forma avanzada de conectar)
+            $ips = @gethostbynamel(gethostname());
+            $lan = '';
+            if (is_array($ips)) foreach ($ips as $ip) { if (preg_match('/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/', $ip)) { $lan = $ip; break; } }
+            if ($lan === '') api_err('Esta PC no tiene direccion de red local.');
+            $data = array('name' => php_uname('n'), 'url' => 'http://' . $lan . '/nexa-files/', 'token' => NEXA_TOKEN);
+            api_out(array('ok' => true, 'code' => base64_encode(json_encode($data)), 'url' => $data['url']));
+            break;
+        }
+        case 'peer_save_code': {   // POST: code -> guarda el vinculo desde un codigo pegado
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') api_err('Usa POST.');
+            $raw = isset($_POST['code']) ? trim((string)$_POST['code']) : '';
+            $j = json_decode((string)@base64_decode($raw), true);
+            if (!is_array($j) || empty($j['url']) || empty($j['token'])) api_err('Ese codigo no sirve. Copialo de nuevo desde la otra computadora.');
+            $peers = peers_load();
+            $peers[] = array('id' => substr(md5(uniqid('', true) . $j['url']), 0, 12), 'name' => isset($j['name']) && $j['name'] !== '' ? $j['name'] : 'Otra computadora', 'url' => $j['url'], 'token' => $j['token']);
+            peers_save_all($peers);
+            log_action('peer_save_code', $j['url']);
+            api_out(array('ok' => true));
             break;
         }
         case 'peers': {
@@ -717,7 +979,7 @@ if ($isApi || $action === 'download' || $action === 'view' || $action === 'media
                 'server' => isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : '',
                 'user' => get_current_user(),
                 'time' => date('Y-m-d H:i:s'),
-                'version' => '2.7.0',
+                'version' => '2.8.0',
                 'exec_enabled' => NEXA_ALLOW_EXEC,
                 'media' => media_tools_info(),
                 'everything' => array('es_exe' => is_file(__DIR__ . '/es.exe') ? (__DIR__ . '/es.exe') : (is_file('C:\\Program Files\\Everything\\es.exe') ? 'C:\\Program Files\\Everything\\es.exe' : null), 'fallback_nativo' => true),
@@ -1452,7 +1714,7 @@ function page_head($title) {
 }
 function page_nav() {
     echo '<header class="top"><div class="in">'
-        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.7.0</span></a>'
+        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.8.0</span></a>'
         . '<nav class="main">'
         . '<a href="index.php">' . icon('house') . ' Archivos</a>'
         . '<a href="' . h(url_for(array('action' => 'code'))) . '">' . icon('code') . ' Editor</a>'
@@ -1637,10 +1899,21 @@ if ($action === 'esearch_ui' || $action === 'search_ui') {
 
 // ============ CONVERTIDOR PROFESIONAL (cola) ============
 if ($action === 'share_ui') {
-    page_head('Nexa Files - Compartir entre PCs');
+    page_head('Nexa Files - Compartir');
     page_nav();
     ?>
     <style>
+      .bigbtn{font-size:16px;padding:13px 22px}
+      .steps{display:flex;gap:14px;flex-wrap:wrap;margin:10px 0}
+      .step{flex:1;min-width:180px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px}
+      .step .n{display:inline-flex;width:28px;height:28px;border-radius:50%;background:var(--amber);color:#111;font-weight:800;align-items:center;justify-content:center;margin-bottom:6px}
+      .found{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+      .pccard{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:210px;display:flex;gap:12px;align-items:center}
+      .pccard .ic{font-size:34px;color:var(--amber)}
+      .bigcode{font-size:42px;font-weight:800;letter-spacing:8px;color:var(--amber);text-align:center;margin:8px 0}
+      .spin{width:22px;height:22px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--amber);display:inline-block;animation:nfspin 0.9s linear infinite;vertical-align:-5px}
+      @keyframes nfspin{to{transform:rotate(360deg)}}
+      .askbox{border:2px solid var(--amber);border-radius:12px;padding:14px;margin-bottom:12px;background:rgba(232,163,61,.07)}
       .peerbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
       .peerbar select,.peerbar input{background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:9px 10px;font-size:14px}
       .dot{width:10px;height:10px;border-radius:50%;background:#64748b;display:inline-block}
@@ -1654,71 +1927,219 @@ if ($action === 'share_ui') {
       .plist td,.plist th{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left}
       .plist tr.dir{cursor:pointer}
       .plist tr:hover td{background:rgba(232,163,61,.05)}
-      .midcol{display:flex;flex-direction:column;gap:10px;justify-content:center;min-width:170px}
+      .midcol{display:flex;flex-direction:column;gap:10px;justify-content:center;min-width:180px}
       .copybtn{padding:14px 10px;font-size:14.5px}
       .job{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;background:var(--panel)}
       .bar2{height:10px;border-radius:6px;background:var(--panel2);overflow:hidden;margin-top:6px}
       .bar2>div{height:100%;background:linear-gradient(90deg,#E8A33D,#f2b95c);border-radius:6px;transition:width .5s ease}
-      .pform{display:none;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px}
-      .pform.open{display:flex}
-      .pform label{font-size:12.5px;color:var(--muted);display:block;margin-bottom:4px}
+      details.adv summary{cursor:pointer;font-weight:600}
+      .guestrow{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
       @media (max-width:900px){.panes{flex-direction:column}.midcol{flex-direction:row}}
     </style>
+    <div id="askZone"></div>
     <div class="bar">
-      <strong><i class="ph ph-share-network"></i> Compartir entre PCs</strong>
-      <p style="margin:6px 0 0;color:var(--muted);font-size:13.5px">Copia archivos entre esta PC y otra que tambien corra Nexa Files, directo desde el navegador — sin depender del recurso compartido de Windows. En la otra PC, abri su Nexa Files para ver su direccion (la URL de su navegador) y su token esta en su <code>config.php</code>.</p>
+      <strong style="font-size:17px"><i class="ph ph-share-network"></i> Compartir con otra computadora</strong>
+      <div class="steps">
+        <div class="step"><span class="n">1</span><br>Abri <b>Nexa Files</b> en la otra computadora (desde su navegador).</div>
+        <div class="step"><span class="n">2</span><br>Toca el boton <b>Buscar computadoras cerca</b> de aca abajo.</div>
+        <div class="step"><span class="n">3</span><br>Toca <b>Conectar</b> en la que quieras y, en la otra computadora, toca <b>Permitir</b>.</div>
+      </div>
+      <button type="button" class="btn primary bigbtn" id="btnDiscover"><i class="ph ph-magnifying-glass"></i> Buscar computadoras cerca</button>
+      <span id="discMsg" style="margin-left:10px;color:var(--muted)"></span>
+      <div class="found" id="foundBox"></div>
+      <div id="pairBox" style="display:none;margin-top:14px">
+        <p style="margin:0">En la otra computadora va a aparecer este numero. Si es el mismo, alla tocan <b>Permitir</b>:</p>
+        <div class="bigcode" id="pairCode">------</div>
+        <p style="text-align:center;margin:0"><span class="spin"></span> Esperando que acepten en la otra computadora… <button type="button" class="btn" id="btnPairCancel">Cancelar</button></p>
+      </div>
     </div>
     <div class="bar">
       <div class="peerbar">
-        <label><i class="ph ph-plugs-connected"></i> PC vinculada:
+        <label><i class="ph ph-plugs-connected"></i> Computadora conectada:
           <select id="peerSel" style="margin-left:6px"><option value="">— ninguna —</option></select></label>
         <span id="peerStatus"><span class="dot"></span> <span id="peerStatusTxt">sin probar</span></span>
         <button type="button" class="btn" id="btnPing"><i class="ph ph-pulse"></i> Probar</button>
-        <button type="button" class="btn" id="btnAdd"><i class="ph ph-plus"></i> Vincular PC</button>
-        <button type="button" class="btn" id="btnDel"><i class="ph ph-trash"></i> Desvincular</button>
+        <button type="button" class="btn" id="btnDel"><i class="ph ph-trash"></i> Desconectar</button>
       </div>
-      <form class="pform" id="peerForm">
-        <div><label>Nombre (ej. Laptop)</label><input id="pfName" size="16" required></div>
-        <div><label>Direccion de su Nexa Files</label><input id="pfUrl" size="34" placeholder="http://192.168.1.20/nexa-files/" required></div>
-        <div><label>Token de esa PC</label><input id="pfToken" size="22" type="password" autocomplete="off"></div>
-        <button type="submit" class="btn primary"><i class="ph ph-floppy-disk"></i> Guardar vinculo</button>
-      </form>
       <div class="panes">
         <div class="pane">
-          <div class="phead"><strong><i class="ph ph-desktop"></i> Esta PC</strong>
+          <div class="phead"><strong><i class="ph ph-desktop"></i> Esta computadora</strong>
             <input id="localPath" placeholder="Unidades"><button type="button" class="btn" id="localUp"><i class="ph ph-arrow-up"></i> Subir</button></div>
           <div class="plist" id="localList"><table><tbody><tr><td>Cargando…</td></tr></tbody></table></div>
         </div>
         <div class="midcol">
-          <button type="button" class="btn primary copybtn" id="btnPush">Copiar a la otra PC <i class="ph ph-arrow-right"></i></button>
-          <button type="button" class="btn primary copybtn" id="btnPull"><i class="ph ph-arrow-left"></i> Traer a esta PC</button>
-          <p style="font-size:12.5px;color:var(--muted);margin:0">Marca archivos de un panel y copialos a la carpeta abierta en el otro. Las carpetas completas llegan en la proxima version.</p>
+          <button type="button" class="btn primary copybtn" id="btnPush">Enviar a la otra <i class="ph ph-arrow-right"></i></button>
+          <button type="button" class="btn primary copybtn" id="btnPull"><i class="ph ph-arrow-left"></i> Traer de la otra</button>
+          <p style="font-size:12.5px;color:var(--muted);margin:0">Marca archivos de un lado y envialos a la carpeta abierta en el otro lado.</p>
         </div>
         <div class="pane">
-          <div class="phead"><strong><i class="ph ph-laptop"></i> <span id="remoteTitle">Otra PC</span></strong>
+          <div class="phead"><strong><i class="ph ph-laptop"></i> <span id="remoteTitle">La otra computadora</span></strong>
             <input id="remotePath" placeholder="Unidades"><button type="button" class="btn" id="remoteUp"><i class="ph ph-arrow-up"></i> Subir</button></div>
-          <div class="plist" id="remoteList"><table><tbody><tr><td>Vincula una PC para ver sus archivos.</td></tr></tbody></table></div>
+          <div class="plist" id="remoteList"><table><tbody><tr><td>Conecta una computadora para ver sus archivos.</td></tr></tbody></table></div>
         </div>
       </div>
     </div>
     <div class="bar">
-      <strong><i class="ph ph-arrows-left-right"></i> Transferencias</strong>
-      <button type="button" class="btn" id="btnClearJobs" style="float:right"><i class="ph ph-broom"></i> Limpiar terminadas</button>
-      <div id="jobsBox" style="margin-top:10px"><p style="color:var(--muted)">Sin transferencias todavia.</p></div>
+      <strong><i class="ph ph-arrows-left-right"></i> Envios</strong>
+      <button type="button" class="btn" id="btnClearJobs" style="float:right"><i class="ph ph-broom"></i> Limpiar terminados</button>
+      <div id="jobsBox" style="margin-top:10px"><p style="color:var(--muted)">Todavia no enviaste nada.</p></div>
+    </div>
+    <div class="bar">
+      <strong><i class="ph ph-shield-check"></i> ¿Quien puede entrar a esta computadora?</strong>
+      <div id="guestBox" style="margin-top:8px"><p style="color:var(--muted)">Nadie mas. Cuando aceptas una conexion, esa computadora queda en esta lista y le podes quitar el acceso cuando quieras.</p></div>
+      <details class="adv" style="margin-top:12px">
+        <summary>Formas avanzadas de conectar</summary>
+        <div style="margin-top:10px">
+          <p><b>Con un codigo:</b> en la otra computadora, en esta misma pantalla, toca «Mostrar mi codigo», copialo y pegalo aca:</p>
+          <p><input id="pasteCode" size="46" placeholder="Pega el codigo de la otra computadora"> <button type="button" class="btn" id="btnPaste"><i class="ph ph-link-simple"></i> Conectar con codigo</button>
+          <button type="button" class="btn" id="btnMyCode"><i class="ph ph-qr-code"></i> Mostrar mi codigo</button></p>
+          <p id="myCodeBox" style="display:none"><textarea id="myCode" rows="3" style="width:100%;background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:8px" readonly></textarea>
+          <span style="color:var(--muted);font-size:12.5px">Pasale este codigo solo a quien quieras dejar entrar a esta computadora.</span></p>
+          <hr>
+          <p><b>A mano</b> (nombre, direccion y clave de la otra computadora):</p>
+          <form id="peerForm" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+            <div><label style="font-size:12.5px;color:var(--muted)">Nombre</label><br><input id="pfName" size="14"></div>
+            <div><label style="font-size:12.5px;color:var(--muted)">Direccion</label><br><input id="pfUrl" size="30" placeholder="http://192.168.1.20/nexa-files/"></div>
+            <div><label style="font-size:12.5px;color:var(--muted)">Clave (token)</label><br><input id="pfToken" size="18" type="password" autocomplete="off"></div>
+            <button type="submit" class="btn"><i class="ph ph-floppy-disk"></i> Guardar</button>
+          </form>
+        </div>
+      </details>
     </div>
     <script>
     var API = 'index.php?api=1&action=';
     var state = { peer: '', localPath: '', remotePath: '', localParent: '', remoteParent: '', peers: [] };
     function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
     function fmtSize(n){ if(n==null) return '-'; var u=['B','KB','MB','GB','TB'], i=0; n=Number(n); while(n>=1024 && i<4){ n/=1024; i++; } return (i===0?n:Math.round(n*10)/10)+' '+u[i]; }
+    function fmtCode(c){ return c ? c.substring(0,3) + ' ' + c.substring(3,6) : '------'; }
     function api(action, opts){
       opts = opts || {};
       var url = API + action + (opts.qs ? '&' + opts.qs : '');
       var init = { method: opts.method || 'GET' };
-      if (opts.body) { init.body = opts.body; }
+      if (opts.body) init.body = opts.body;
       return fetch(url, init).then(function(r){ return r.json(); });
     }
     function qs(obj){ return Object.keys(obj).map(function(k){ return encodeURIComponent(k)+'='+encodeURIComponent(obj[k]); }).join('&'); }
+    function post(obj){ var b = new URLSearchParams(); Object.keys(obj).forEach(function(k){ b.set(k, obj[k]); }); return b; }
+
+    // ---------- Buscar y conectar ----------
+    document.getElementById('btnDiscover').addEventListener('click', function(){
+      var msg = document.getElementById('discMsg');
+      msg.innerHTML = '<span class="spin"></span> Buscando… puede tardar unos segundos';
+      document.getElementById('foundBox').innerHTML = '';
+      api('discover').then(function(j){
+        msg.textContent = '';
+        var box = document.getElementById('foundBox');
+        if (!j.found || !j.found.length) {
+          box.innerHTML = '<p style="color:var(--muted)">No encontre ninguna otra computadora con Nexa Files cerca. Fijate que este abierto en la otra y que esten en la misma red (el mismo wifi o cable).</p>';
+          return;
+        }
+        box.innerHTML = j.found.map(function(f){
+          return '<div class="pccard"><span class="ic"><i class="ph ph-desktop"></i></span><div><b>' + esc(f.name) + '</b><br><span style="color:var(--muted);font-size:12.5px">Computadora cercana</span></div><button type="button" class="btn primary" data-connect="' + esc(f.url) + '">Conectar</button></div>';
+        }).join('');
+        box.querySelectorAll('[data-connect]').forEach(function(b){
+          b.addEventListener('click', function(){ startPair(b.getAttribute('data-connect')); });
+        });
+      }).catch(function(){ msg.textContent = 'La busqueda fallo. Proba de nuevo.'; });
+    });
+    var pairTimer = null;
+    function startPair(url){
+      api('pair_start', { method: 'POST', body: post({ url: url }) }).then(function(j){
+        if (!j.ok) { alert(j.error || 'No se pudo pedir la conexion.'); return; }
+        document.getElementById('pairCode').textContent = fmtCode(j.code);
+        document.getElementById('pairBox').style.display = 'block';
+        document.getElementById('pairBox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (pairTimer) clearInterval(pairTimer);
+        pairTimer = setInterval(pollPair, 2000);
+        pollPair();
+      });
+    }
+    function stopPair(){
+      if (pairTimer) { clearInterval(pairTimer); pairTimer = null; }
+      document.getElementById('pairBox').style.display = 'none';
+    }
+    function pollPair(){
+      api('pair_status').then(function(j){
+        if (j.status === 'ready') {
+          stopPair();
+          alert('¡Listo! Ya estas conectado con ' + (j.name || 'la otra computadora') + '.');
+          loadPeers();
+        } else if (j.status === 'rejected') {
+          stopPair();
+          alert('En la otra computadora dijeron que no. Proba de nuevo cuando esten de acuerdo.');
+        } else if (j.status === 'consumed' || j.status === 'none') {
+          stopPair();
+        }
+      });
+    }
+    document.getElementById('btnPairCancel').addEventListener('click', stopPair);
+
+    // ---------- Pedidos que llegan a ESTA computadora ----------
+    function pollPending(){
+      api('pair_pending').then(function(j){
+        var zone = document.getElementById('askZone');
+        if (!j.pending || !j.pending.length) { zone.innerHTML = ''; return; }
+        zone.innerHTML = j.pending.map(function(p){
+          return '<div class="askbox"><strong style="font-size:16px"><i class="ph ph-bell-ringing"></i> «' + esc(p.name) + '» quiere conectarse a esta computadora</strong>'
+            + '<p style="margin:6px 0">Si el numero que te muestra la otra computadora es este, toca Permitir:</p>'
+            + '<div class="bigcode">' + fmtCode(p.code) + '</div>'
+            + '<p style="text-align:center;margin:0"><button type="button" class="btn primary bigbtn" data-allow="' + p.id + '"><i class="ph ph-check"></i> Permitir</button> '
+            + '<button type="button" class="btn" data-deny="' + p.id + '"><i class="ph ph-x"></i> No permitir</button></p></div>';
+        }).join('');
+        zone.querySelectorAll('[data-allow]').forEach(function(b){ b.addEventListener('click', function(){ decide(b.getAttribute('data-allow'), 1); }); });
+        zone.querySelectorAll('[data-deny]').forEach(function(b){ b.addEventListener('click', function(){ decide(b.getAttribute('data-deny'), 0); }); });
+      });
+    }
+    function decide(id, allow){
+      api('pair_decide', { method: 'POST', body: post({ id: id, allow: allow ? '1' : '' }) }).then(function(){ pollPending(); loadGuests(); });
+    }
+    setInterval(pollPending, 4000);
+    pollPending();
+
+    // ---------- Invitados de esta computadora ----------
+    function loadGuests(){
+      api('guests').then(function(j){
+        var box = document.getElementById('guestBox');
+        if (!j.guests || !j.guests.length) { box.innerHTML = '<p style="color:var(--muted)">Nadie mas. Cuando aceptas una conexion, esa computadora queda en esta lista y le podes quitar el acceso cuando quieras.</p>'; return; }
+        box.innerHTML = j.guests.map(function(g){
+          return '<div class="guestrow"><i class="ph ph-desktop"></i> <b>' + esc(g.name) + '</b> <span style="color:var(--muted);font-size:12.5px">desde ' + esc(g.created) + '</span> <button type="button" class="btn" data-revoke="' + g.id + '"><i class="ph ph-prohibit"></i> Quitar acceso</button></div>';
+        }).join('');
+        box.querySelectorAll('[data-revoke]').forEach(function(b){
+          b.addEventListener('click', function(){
+            if (!confirm('¿Quitarle el acceso a esta computadora?')) return;
+            api('guest_revoke', { method: 'POST', body: post({ id: b.getAttribute('data-revoke') }) }).then(loadGuests);
+          });
+        });
+      });
+    }
+    loadGuests();
+
+    // ---------- Formas avanzadas ----------
+    document.getElementById('btnMyCode').addEventListener('click', function(){
+      api('my_link_code').then(function(j){
+        if (!j.ok) { alert(j.error || 'Error'); return; }
+        document.getElementById('myCode').value = j.code;
+        document.getElementById('myCodeBox').style.display = 'block';
+      });
+    });
+    document.getElementById('btnPaste').addEventListener('click', function(){
+      var code = document.getElementById('pasteCode').value.trim();
+      if (!code) { alert('Primero pega el codigo.'); return; }
+      api('peer_save_code', { method: 'POST', body: post({ code: code }) }).then(function(j){
+        if (!j.ok) { alert(j.error || 'Error'); return; }
+        alert('¡Conectado! Ya podes copiar archivos abajo.');
+        loadPeers();
+      });
+    });
+    document.getElementById('peerForm').addEventListener('submit', function(ev){
+      ev.preventDefault();
+      api('peer_save', { method: 'POST', body: post({ name: document.getElementById('pfName').value, url: document.getElementById('pfUrl').value, token: document.getElementById('pfToken').value }) }).then(function(j){
+        if (!j.ok) { alert(j.error || 'Error'); return; }
+        loadPeers();
+      });
+    });
+
+    // ---------- Paneles ----------
     function renderPane(boxId, data, side){
       var box = document.getElementById(boxId);
       if (!data || !data.ok) { box.innerHTML = '<table><tbody><tr><td>' + esc(data && data.error ? data.error : 'Error') + '</td></tr></tbody></table>'; return; }
@@ -1760,28 +2181,24 @@ if ($action === 'share_ui') {
       return out;
     }
     function enqueue(dir){
-      if (!state.peer) { alert('Primero vincula una PC.'); return; }
+      if (!state.peer) { alert('Primero conecta una computadora (busca arriba).'); return; }
       var items = dir === 'push' ? selected('local') : selected('remote');
-      if (!items.length) { alert('Marca al menos un archivo en el panel de origen.'); return; }
+      if (!items.length) { alert('Marca al menos un archivo en el lado de origen.'); return; }
       var dest = dir === 'push' ? state.remotePath : state.localPath;
-      if (!dest) { alert('En el panel destino entra primero a una carpeta.'); return; }
-      var body = new URLSearchParams();
-      body.set('peer', state.peer); body.set('dir', dir); body.set('dest', dest);
-      body.set('items', JSON.stringify(items));
-      api('peer_enqueue', { method: 'POST', body: body }).then(function(j){
+      if (!dest) { alert('En el otro lado entra primero a una carpeta.'); return; }
+      api('peer_enqueue', { method: 'POST', body: post({ peer: state.peer, dir: dir, dest: dest, items: JSON.stringify(items) }) }).then(function(j){
         if (!j.ok) { alert(j.error || 'Error'); return; }
         pollJobs();
-        if (dir === 'push') loadRemote(state.remotePath);
       });
     }
     function renderJobs(jobs){
       var box = document.getElementById('jobsBox');
-      if (!jobs || !jobs.length) { box.innerHTML = '<p style="color:var(--muted)">Sin transferencias todavia.</p>'; return false; }
+      if (!jobs || !jobs.length) { box.innerHTML = '<p style="color:var(--muted)">Todavia no enviaste nada.</p>'; return false; }
       var active = false, html = '';
       jobs.forEach(function(j){
         if (j.status === 'queued' || j.status === 'running') active = true;
         var arrow = j.dir === 'push' ? 'ph-arrow-right' : 'ph-arrow-left';
-        var st = { queued: 'En cola', running: 'Copiando…', done: 'Listo', error: 'Error', cancelled: 'Cancelada' }[j.status] || j.status;
+        var st = { queued: 'Esperando', running: 'Copiando…', done: 'Listo', error: 'Error', cancelled: 'Cancelado' }[j.status] || j.status;
         html += '<div class="job"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><i class="ph ' + arrow + '"></i> <b>' + esc(j.name) + '</b> <span style="color:var(--muted)">' + esc(j.peer_name) + ' · ' + st + (j.size ? ' · ' + fmtSize(j.done) + ' / ' + fmtSize(j.size) : (j.done ? ' · ' + fmtSize(j.done) : '')) + (j.error ? ' · <span style="color:#f87171">' + esc(j.error) + '</span>' : '') + '</span>'
           + ((j.status === 'queued' || j.status === 'running') ? '<button type="button" class="btn" data-cancel="' + j.id + '"><i class="ph ph-x"></i> Cancelar</button>' : '')
           + '</div><div class="bar2"><div style="width:' + (j.progress || 0) + '%"></div></div></div>';
@@ -1789,8 +2206,7 @@ if ($action === 'share_ui') {
       box.innerHTML = html;
       box.querySelectorAll('[data-cancel]').forEach(function(b){
         b.addEventListener('click', function(){
-          var body = new URLSearchParams(); body.set('id', b.getAttribute('data-cancel'));
-          api('peer_job_cancel', { method: 'POST', body: body }).then(function(){ pollJobs(); });
+          api('peer_job_cancel', { method: 'POST', body: post({ id: b.getAttribute('data-cancel') }) }).then(function(){ pollJobs(); });
         });
       });
       return active;
@@ -1807,15 +2223,19 @@ if ($action === 'share_ui') {
       api('peers').then(function(j){
         state.peers = j.peers || [];
         var sel = document.getElementById('peerSel');
-        sel.innerHTML = '<option value="">— ninguna —</option>' + state.peers.map(function(p){ return '<option value="' + p.id + '">' + esc(p.name) + ' (' + esc(p.url) + ')</option>'; }).join('');
-        if (state.peers.length) { sel.value = state.peers[0].id; state.peer = sel.value; onPeerChange(); }
+        var keep = state.peer;
+        sel.innerHTML = '<option value="">— ninguna —</option>' + state.peers.map(function(p){ return '<option value="' + p.id + '">' + esc(p.name) + '</option>'; }).join('');
+        state.peer = (keep && state.peers.some(function(p){ return p.id === keep; })) ? keep : (state.peers.length ? state.peers[state.peers.length - 1].id : '');
+        sel.value = state.peer;
+        onPeerChange();
       });
     }
     function onPeerChange(){
       var p = state.peers.filter(function(x){ return x.id === state.peer; })[0];
-      document.getElementById('remoteTitle').textContent = p ? p.name : 'Otra PC';
+      document.getElementById('remoteTitle').textContent = p ? p.name : 'La otra computadora';
       setStatus('', 'sin probar');
       if (state.peer) { ping(); loadRemote(''); }
+      else document.getElementById('remoteList').innerHTML = '<table><tbody><tr><td>Conecta una computadora para ver sus archivos.</td></tr></tbody></table>';
     }
     function setStatus(cls, txt){
       var d = document.querySelector('#peerStatus .dot');
@@ -1826,30 +2246,16 @@ if ($action === 'share_ui') {
       if (!state.peer) { setStatus('', 'sin probar'); return; }
       setStatus('', 'probando…');
       api('peer_ping', { qs: qs({ peer: state.peer }) }).then(function(j){
-        if (j.ok) setStatus('ok', 'conectada: ' + (j.host || '') + ' · Nexa Files v' + (j.version || '?'));
-        else setStatus('bad', j.error || 'sin conexion');
-      }).catch(function(){ setStatus('bad', 'sin conexion'); });
+        if (j.ok) setStatus('ok', 'conectada');
+        else setStatus('bad', 'sin conexion ahora');
+      }).catch(function(){ setStatus('bad', 'sin conexion ahora'); });
     }
     document.getElementById('peerSel').addEventListener('change', function(){ state.peer = this.value; onPeerChange(); });
     document.getElementById('btnPing').addEventListener('click', ping);
-    document.getElementById('btnAdd').addEventListener('click', function(){ document.getElementById('peerForm').classList.toggle('open'); });
     document.getElementById('btnDel').addEventListener('click', function(){
       if (!state.peer) return;
-      if (!confirm('¿Desvincular esta PC?')) return;
-      var body = new URLSearchParams(); body.set('id', state.peer);
-      api('peer_delete', { method: 'POST', body: body }).then(function(){ state.peer = ''; loadPeers(); });
-    });
-    document.getElementById('peerForm').addEventListener('submit', function(ev){
-      ev.preventDefault();
-      var body = new URLSearchParams();
-      body.set('name', document.getElementById('pfName').value);
-      body.set('url', document.getElementById('pfUrl').value);
-      body.set('token', document.getElementById('pfToken').value);
-      api('peer_save', { method: 'POST', body: body }).then(function(j){
-        if (!j.ok) { alert(j.error || 'Error'); return; }
-        document.getElementById('peerForm').classList.remove('open');
-        loadPeers();
-      });
+      if (!confirm('¿Desconectar esta computadora?')) return;
+      api('peer_delete', { method: 'POST', body: post({ id: state.peer }) }).then(function(){ state.peer = ''; loadPeers(); });
     });
     document.getElementById('btnPush').addEventListener('click', function(){ enqueue('push'); });
     document.getElementById('btnPull').addEventListener('click', function(){ enqueue('pull'); });
@@ -1858,7 +2264,7 @@ if ($action === 'share_ui') {
     document.getElementById('localPath').addEventListener('keydown', function(ev){ if (ev.key === 'Enter') loadLocal(this.value); });
     document.getElementById('remotePath').addEventListener('keydown', function(ev){ if (ev.key === 'Enter') loadRemote(this.value); });
     document.getElementById('btnClearJobs').addEventListener('click', function(){
-      api('peer_jobs_clear', { method: 'POST', body: new URLSearchParams() }).then(function(){ pollJobs(); });
+      api('peer_jobs_clear', { method: 'POST', body: post({}) }).then(function(){ pollJobs(); });
     });
     loadLocal('');
     loadPeers();
