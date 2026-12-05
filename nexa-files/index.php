@@ -1,6 +1,10 @@
 <?php
 // ============================================================
-//  NEXA FILES v2.8.0
+//  NEXA FILES v2.9.0
+//  (v2.9.0: fase visual premium — arrastrar y soltar
+//  entre los paneles de Compartir y desde el escritorio
+//  al explorador, animaciones de entrada, focos y
+//  barras de desplazamiento pulidas en toda la app.)
 //  (v2.8.0: Compartir SIN lenguaje tecnico — buscar
 //  computadoras cercanas, conectar con un toque y un codigo
 //  de 6 digitos que se aprueba en la otra PC; acceso de
@@ -539,7 +543,7 @@ $pubAction = isset($_REQUEST['action']) ? (string)$_REQUEST['action'] : '';
 if ($isApi && in_array($pubAction, array('whoami', 'pair_request', 'pair_poll'), true)) {
     header('Content-Type: application/json; charset=utf-8');
     if ($pubAction === 'whoami') {
-        echo json_encode(array('ok' => true, 'app' => 'nexa-files', 'name' => php_uname('n'), 'version' => '2.8.0'));
+        echo json_encode(array('ok' => true, 'app' => 'nexa-files', 'name' => php_uname('n'), 'version' => '2.9.0'));
         exit;
     }
     $pdir = __DIR__ . '\\peer-jobs';
@@ -979,7 +983,7 @@ if ($isApi || $action === 'download' || $action === 'view' || $action === 'media
                 'server' => isset($_SERVER['SERVER_SOFTWARE']) ? $_SERVER['SERVER_SOFTWARE'] : '',
                 'user' => get_current_user(),
                 'time' => date('Y-m-d H:i:s'),
-                'version' => '2.8.0',
+                'version' => '2.9.0',
                 'exec_enabled' => NEXA_ALLOW_EXEC,
                 'media' => media_tools_info(),
                 'everything' => array('es_exe' => is_file(__DIR__ . '/es.exe') ? (__DIR__ . '/es.exe') : (is_file('C:\\Program Files\\Everything\\es.exe') ? 'C:\\Program Files\\Everything\\es.exe' : null), 'fallback_nativo' => true),
@@ -1710,11 +1714,30 @@ function page_head($title) {
     .st.queued{color:#93c5fd}.st.running{color:var(--acc2);border-color:#57451c;background:#2b2110}
     .st.done{color:var(--ok)}.st.error{color:#f87171}.st.cancelled{color:var(--mut)}
     @media(max-width:720px){input[type=text]{min-width:0;width:100%}nav.main{margin-left:0}td,th{padding:7px}main,.wrap{padding:12px}}
+    :root{--amber:#E8A33D;--ink:#e5e7eb}
+    ::selection{background:rgba(232,163,61,.35)}
+    html{scroll-behavior:smooth}
+    .bar{animation:nfUp .45s ease both}
+    @keyframes nfUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+    button,.act,nav.main a,.chip{transition:all .16s ease}
+    button:active{transform:scale(.97)}
+    nav.main a:hover,.chip:hover{transform:translateY(-1px)}
+    :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+    ::-webkit-scrollbar{width:10px;height:10px}
+    ::-webkit-scrollbar-thumb{background:#2b3a55;border-radius:8px;border:2px solid var(--bg)}
+    ::-webkit-scrollbar-thumb:hover{background:var(--acc)}
+    ::-webkit-scrollbar-track{background:transparent}
+    #dropOverlay{position:fixed;inset:14px;border:2.5px dashed var(--acc);border-radius:18px;background:rgba(11,17,32,.92);display:none;align-items:center;justify-content:center;z-index:80;pointer-events:none}
+    #dropOverlay.show{display:flex}
+    #dropOverlay .in{text-align:center;color:var(--acc2)}
+    #dropOverlay .in .big{font-size:52px}
+    #dropOverlay .in p{font-size:19px;font-weight:700;margin:8px 0 0}
+    @media (prefers-reduced-motion: reduce){.bar{animation:none}html{scroll-behavior:auto}}
     </style></head><body>';
 }
 function page_nav() {
     echo '<header class="top"><div class="in">'
-        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.8.0</span></a>'
+        . '<a class="brand" href="index.php"><span class="logo">' . icon('folder-open', true) . '</span> Nexa Files <span class="ver">v2.9.0</span></a>'
         . '<nav class="main">'
         . '<a href="index.php">' . icon('house') . ' Archivos</a>'
         . '<a href="' . h(url_for(array('action' => 'code'))) . '">' . icon('code') . ' Editor</a>'
@@ -1934,6 +1957,11 @@ if ($action === 'share_ui') {
       .bar2>div{height:100%;background:linear-gradient(90deg,#E8A33D,#f2b95c);border-radius:6px;transition:width .5s ease}
       details.adv summary{cursor:pointer;font-weight:600}
       .guestrow{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+      .pane .plist{transition:box-shadow .15s ease,background .15s ease}
+      .pane.droptarget .plist{box-shadow:0 0 0 2px var(--amber) inset,0 0 24px rgba(232,163,61,.25);background:rgba(232,163,61,.06)}
+      tr.dragging{opacity:.45}
+      tr[data-drag]{cursor:grab}
+      tr[data-drag]:active{cursor:grabbing}
       @media (max-width:900px){.panes{flex-direction:column}.midcol{flex-direction:row}}
     </style>
     <div id="askZone"></div>
@@ -2147,7 +2175,7 @@ if ($action === 'share_ui') {
       (data.items || []).forEach(function(it){
         var icon = it.type === 'dir' ? 'ph-folder' : 'ph-file';
         var check = it.type === 'dir' ? '' : '<input type="checkbox" class="sel" data-side="' + side + '" data-path="' + esc(it.path) + '" data-name="' + esc(it.name) + '" data-size="' + (it.size==null?'':it.size) + '">';
-        rows += '<tr class="' + (it.type === 'dir' ? 'dir' : '') + '" data-side="' + side + '" data-path="' + esc(it.path) + '" data-type="' + it.type + '"><td style="width:26px">' + check + '</td><td><i class="ph ' + icon + '"></i> ' + esc(it.name) + '</td><td style="width:90px;text-align:right">' + (it.type === 'dir' ? '' : fmtSize(it.size)) + '</td></tr>';
+        rows += '<tr class="' + (it.type === 'dir' ? 'dir' : '') + '" data-side="' + side + '" data-path="' + esc(it.path) + '" data-type="' + it.type + '"' + (it.type === 'dir' ? '' : ' draggable="true" data-drag="1"') + '"><td style="width:26px">' + check + '</td><td><i class="ph ' + icon + '"></i> ' + esc(it.name) + '</td><td style="width:90px;text-align:right">' + (it.type === 'dir' ? '' : fmtSize(it.size)) + '</td></tr>';
       });
       box.innerHTML = '<table><tbody>' + (rows || '<tr><td>Carpeta vacia.</td></tr>') + '</tbody></table>';
       box.querySelectorAll('tr.dir').forEach(function(tr){
@@ -2181,15 +2209,9 @@ if ($action === 'share_ui') {
       return out;
     }
     function enqueue(dir){
-      if (!state.peer) { alert('Primero conecta una computadora (busca arriba).'); return; }
       var items = dir === 'push' ? selected('local') : selected('remote');
       if (!items.length) { alert('Marca al menos un archivo en el lado de origen.'); return; }
-      var dest = dir === 'push' ? state.remotePath : state.localPath;
-      if (!dest) { alert('En el otro lado entra primero a una carpeta.'); return; }
-      api('peer_enqueue', { method: 'POST', body: post({ peer: state.peer, dir: dir, dest: dest, items: JSON.stringify(items) }) }).then(function(j){
-        if (!j.ok) { alert(j.error || 'Error'); return; }
-        pollJobs();
-      });
+      enqueueItems(dir, items);
     }
     function renderJobs(jobs){
       var box = document.getElementById('jobsBox');
@@ -2265,6 +2287,63 @@ if ($action === 'share_ui') {
     document.getElementById('remotePath').addEventListener('keydown', function(ev){ if (ev.key === 'Enter') loadRemote(this.value); });
     document.getElementById('btnClearJobs').addEventListener('click', function(){
       api('peer_jobs_clear', { method: 'POST', body: post({}) }).then(function(){ pollJobs(); });
+    });
+    // ---------- Arrastrar y soltar entre paneles ----------
+    function enqueueItems(dir, items){
+      if (!state.peer) { alert('Primero conecta una computadora (busca arriba).'); return; }
+      if (!items.length) return;
+      var dest = dir === 'push' ? state.remotePath : state.localPath;
+      if (!dest) { alert('En el otro lado entra primero a una carpeta.'); return; }
+      api('peer_enqueue', { method: 'POST', body: post({ peer: state.peer, dir: dir, dest: dest, items: JSON.stringify(items) }) }).then(function(j){
+        if (!j.ok) { alert(j.error || 'Error'); return; }
+        pollJobs();
+      });
+    }
+    var dragItem = null;
+    document.addEventListener('dragstart', function(e){
+      var tr = e.target && e.target.closest ? e.target.closest('tr[data-drag]') : null;
+      if (!tr) return;
+      dragItem = { side: tr.getAttribute('data-side'), path: tr.getAttribute('data-path'), name: '', size: null };
+      var cb = tr.querySelector('input.sel');
+      if (cb) { dragItem.name = cb.getAttribute('data-name'); dragItem.size = cb.getAttribute('data-size') === '' ? null : Number(cb.getAttribute('data-size')); }
+      e.dataTransfer.effectAllowed = 'copy';
+      try { e.dataTransfer.setData('text/plain', 'nexa-file'); } catch (err) {}
+      tr.classList.add('dragging');
+    });
+    document.addEventListener('dragend', function(){
+      dragItem = null;
+      document.querySelectorAll('.dragging').forEach(function(x){ x.classList.remove('dragging'); });
+      document.querySelectorAll('.pane').forEach(function(p){ p.classList.remove('droptarget'); });
+    });
+    function uploadOsFiles(files){
+      if (!state.localPath) { alert('Primero entra a una carpeta en el panel de esta computadora.'); return; }
+      var list = Array.prototype.slice.call(files), chain = Promise.resolve(), ok = 0;
+      list.forEach(function(f){
+        chain = chain.then(function(){
+          var fd = new FormData(); fd.set('action', 'upload'); fd.set('path', state.localPath); fd.set('file', f);
+          return fetch('index.php?api=1', { method: 'POST', body: fd }).then(function(r){ return r.json(); }).then(function(j){ if (j.ok) ok++; }).catch(function(){});
+        });
+      });
+      chain.then(function(){ loadLocal(state.localPath); if (list.length) alert('Subidos ' + ok + ' de ' + list.length + ' archivo(s) a esta computadora.'); });
+    }
+    [['localList', 'local'], ['remoteList', 'remote']].forEach(function(pair){
+      var box = document.getElementById(pair[0]), side = pair[1];
+      box.addEventListener('dragover', function(e){ e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; box.closest('.pane').classList.add('droptarget'); });
+      box.addEventListener('dragleave', function(e){ if (!box.contains(e.relatedTarget)) box.closest('.pane').classList.remove('droptarget'); });
+      box.addEventListener('drop', function(e){
+        e.preventDefault();
+        box.closest('.pane').classList.remove('droptarget');
+        if (dragItem && dragItem.side !== side) {
+          var it = dragItem; dragItem = null;
+          enqueueItems(it.side === 'local' ? 'push' : 'pull', [{ path: it.path, name: it.name, size: it.size }]);
+          return;
+        }
+        dragItem = null;
+        if (e.dataTransfer.files && e.dataTransfer.files.length) {
+          if (side === 'remote') { alert('Esos archivos vienen de tu escritorio: soltalos primero en el panel de esta computadora y despues arrastralos al otro panel.'); return; }
+          uploadOsFiles(e.dataTransfer.files);
+        }
+      });
     });
     loadLocal('');
     loadPeers();
@@ -3049,6 +3128,7 @@ page_nav();
   </div>
 
   <div id="toast"></div>
+  <div id="dropOverlay"><div class="in"><div class="big"><i class="ph ph-upload-simple"></i></div><p>Solta los archivos para subirlos a esta carpeta</p></div></div>
   <div id="modal"><div class="box">
     <h3>Borrar definitivamente</h3>
     <p id="modaltext"></p>
@@ -3131,6 +3211,34 @@ page_nav();
     });
     return false;
   };
+  // Arrastrar y soltar archivos del escritorio para subirlos a esta carpeta
+  (function(){
+    var overlay = document.getElementById('dropOverlay');
+    if (!overlay) return;
+    var depth = 0;
+    function uploadFiles(files){
+      var list = Array.prototype.slice.call(files);
+      if (!list.length) return;
+      var msg = document.getElementById('upmsg');
+      var chain = Promise.resolve(), done = 0, failed = 0;
+      list.forEach(function(f){
+        chain = chain.then(function(){
+          msg.innerHTML = '<span class="spin"><i class="ph ph-circle-notch"></i></span> Subiendo ' + (done + failed + 1) + ' de ' + list.length + ': ' + f.name;
+          var fd = new FormData();
+          fd.set('action', 'upload'); fd.set('path', CUR); fd.set('file', f);
+          return fetch('index.php?api=1', { method: 'POST', body: fd }).then(function(r){ return r.json(); }).then(function(j){ if (j.ok) done++; else failed++; }).catch(function(){ failed++; });
+        });
+      });
+      chain.then(function(){
+        if (failed === 0) { toastShow('<i class="ph ph-check-circle"></i> <b>' + done + ' archivo(s) subidos</b> a esta carpeta.'); setTimeout(function(){ location.reload(); }, 800); }
+        else { msg.textContent = 'Subidos ' + done + ' de ' + list.length + ' (' + failed + ' con error).'; setTimeout(function(){ location.reload(); }, 1600); }
+      });
+    }
+    window.addEventListener('dragenter', function(e){ e.preventDefault(); depth++; overlay.classList.add('show'); });
+    window.addEventListener('dragover', function(e){ e.preventDefault(); });
+    window.addEventListener('dragleave', function(e){ e.preventDefault(); depth--; if (depth <= 0) { depth = 0; overlay.classList.remove('show'); } });
+    window.addEventListener('drop', function(e){ e.preventDefault(); depth = 0; overlay.classList.remove('show'); if (e.dataTransfer) uploadFiles(e.dataTransfer.files); });
+  })();
   </script>
   <?php elseif ($path !== ''): ?>
     <p>La ruta no existe o no es una carpeta: <?php echo h($path); ?></p>

@@ -1,5 +1,20 @@
-# Nexa Files v2.8 — control de la PC de Erick vía Laragon
+# Nexa Files v2.9 — control de la PC de Erick vía Laragon
 
+> **v2.9.0 — Fase visual premium (arrastrar y soltar)**
+> - En **Compartir**, los archivos se **arrastran de un panel
+>   al otro** (el panel destino se ilumina en ámbar) y la copia
+>   entra en la misma cola con progreso de siempre. También se
+>   pueden soltar archivos del escritorio sobre el panel de
+>   esta computadora para subirlos.
+> - En el **explorador**, arrastrar archivos desde el
+>   escritorio o el Explorador de Windows muestra una pantalla
+>   «Soltá los archivos para subirlos a esta carpeta» y los
+>   sube en fila, con aviso al terminar.
+> - Pulido general en toda la app: animación de entrada de las
+>   tarjetas, botones y navegación con transiciones y foco
+>   visible, barras de desplazamiento finas a juego y respeto
+>   a «reducir movimiento» del sistema.
+>
 > **v2.8.0 — Compartir sin lenguaje técnico**
 > - La pantalla **Compartir** ahora habla como la gente:
 >   «Buscar computadoras cerca», tocar **Conectar**, y en la
